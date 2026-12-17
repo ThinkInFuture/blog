@@ -1,0 +1,1379 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM 推理性能估算：把模型算成一个数（拆算子 → Roofline → TTFT/TPOT）</title>
+<meta name="description" content="LLM 推理性能是怎么估出来的：拆算子 → 单算子 Roofline（本体取 max，开销取加）→ 形状效率修正 → 并行与通信（各层取 max 不相加）→ 装配成 TTFT/TPOT/QPS。内置 DeepSeek-V4 Flash / 950DT 等模型与芯片规格，页面现场计算，每个数字都能往回追。">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="shortcut icon" href="/favicon.ico">
+<style>
+  :root {
+    --bg:#f6f8fc; --card:#ffffff; --soft:#eef2f8; --line:#e2e8f0;
+    --fg:#1b2430; --muted:#44506a; --dim:#48546b;
+    --accent:#2563eb; --accent2:#1d4ed8; --green:#0f9d58; --amber:#8a5200;
+    --red:#c62f2f; --purple:#7c3aed; --cyan:#0891b2;
+    --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin:0; background:var(--bg); color:var(--fg);
+    font:21px/1.72 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+    padding:34px 20px 90px;
+  }
+  .wrap { max-width:1240px; margin:0 auto; }
+  h1 { font-size:36px; margin:0 0 6px; font-weight:650; letter-spacing:-.3px; }
+  .lede { color:var(--muted); font-size:21px; margin:0 0 8px; }
+  .lede b { color:var(--fg); }
+  h2 { font-size:18px; letter-spacing:.14em; color:var(--dim); font-weight:700;
+       margin:34px 0 10px; text-transform:uppercase; }
+  h3 { font-size:21px; margin:0 0 2px; font-weight:640; }
+  .cap { color:var(--muted); font-size:18.5px; line-height:1.6; margin:8px 0 0; }
+  .cap b { color:var(--fg); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px;
+          padding:18px 20px 16px; margin-bottom:16px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  .grid3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:16px; }
+  @media (max-width:900px){ .grid2,.grid3 { grid-template-columns:1fr; } }
+  .formula { font-family:var(--mono); font-size:18px; color:var(--accent2);
+             background:var(--soft); border-radius:7px; padding:7px 11px; margin:10px 0 0;
+             display:inline-block; }
+  svg { display:block; width:100%; height:auto; overflow:visible; }
+  .ax { stroke:#cbd5e1; stroke-width:1; }
+  .gl { stroke:#eef2f8; stroke-width:1; }
+  .t { font-size:13.75px; fill:#3f4c63; }
+  .t.b { font-size:14.4px; font-weight:600; fill:#141c28; }
+  .t.s { font-size:13.1px; fill:#48546b; }
+  .t.mono { font-family:var(--mono); font-size:13.1px; }
+  table.mini { width:100%; border-collapse:collapse; font-size:18px; margin-top:10px; }
+  table.mini th { color:var(--muted); font-weight:600; text-align:left; padding:5px 8px;
+                  border-bottom:1px solid var(--line); }
+  table.mini td { padding:5px 8px; border-bottom:1px dashed var(--line); font-variant-numeric:tabular-nums; }
+  table.mini td.n, table.mini th.n { text-align:right; font-family:var(--mono); }
+  table.mini tr:last-child td { border-bottom:0; }
+  .bars { display:flex; height:7px; border-radius:4px; overflow:hidden; background:var(--soft); min-width:70px; }
+  .bars i { display:block; height:100%; }
+  .bars .c { background:var(--accent); }
+  .bars .m { background:var(--green); }
+  .bars .f { background:#d9a441; }
+  .legend { display:flex; gap:18px; font-size:17px; color:var(--muted); margin-top:8px; flex-wrap:wrap; }
+  .legend span::before { content:""; display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:5px; }
+  .legend .c::before { background:var(--accent); }
+  .legend .m::before { background:var(--green); }
+  .legend .f::before { background:#d9a441; }
+  .nb { background:var(--card); border:1px solid var(--line); border-left:3px solid var(--red);
+        border-radius:10px; padding:12px 14px; }
+  .nb h4 { margin:0 0 6px; font-size:19px; color:var(--red); }
+  .nb p { margin:0; font-size:18px; color:var(--muted); line-height:1.55; }
+  .err { color:var(--red); }
+  .kbd { font-family:var(--mono); font-size:17px; background:var(--soft);
+         padding:1px 6px; border-radius:4px; color:var(--accent2); }
+  .walk-h { margin:22px 0 6px; font-size:17px; color:var(--accent); font-weight:640; }
+  .walk-h:first-of-type { margin-top:4px; }
+  .walk-sum { background:rgba(37,99,235,.06); border:1px solid #bfdbfe; border-radius:10px;
+              padding:12px 16px; margin-top:16px; font-size:17px; color:var(--muted); line-height:1.65; }
+  .walk-sum b { color:var(--fg); }
+  .linkbar { background:rgba(37,99,235,.06); border:1px solid #bfdbfe; border-radius:10px;
+             padding:10px 16px; font-size:13px; margin:0 0 20px; color:var(--muted); }
+  .linkbar b { color:var(--fg); }
+  .linkbar a { color:var(--accent2); font-weight:600; text-decoration:none; }
+  .calcbar { display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end;
+             background:var(--soft); border-radius:10px; padding:12px 14px; margin:12px 0; }
+  .calcbar label { display:flex; flex-direction:column; gap:5px; font-size:16.5px; color:var(--muted); }
+  .calcbar input, .calcbar select {
+    background:#fff; color:var(--fg); border:1px solid var(--line);
+    border-radius:7px; padding:7px 10px; font-size:18px; min-width:100px;
+  }
+  .calcbar button {
+    background:var(--accent); color:#fff; border:0; border-radius:6px;
+    padding:9px 22px; font-size:18px; font-weight:600; cursor:pointer;
+  }
+  .calcbar button:hover { filter:brightness(1.08); }
+  .kpi4 { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-top:12px; }
+  @media (max-width:760px){ .kpi4 { grid-template-columns:repeat(2,1fr); } }
+  .kpi4 div { background:var(--soft); border-radius:9px; padding:10px 12px; }
+  .kpi4 span { display:block; font-size:16.5px; color:var(--muted); }
+  .kpi4 b { font-size:27px; font-weight:700; font-variant-numeric:tabular-nums; }
+  .kpi4 i { font-style:normal; font-size:16.5px; color:#55637a; }
+
+  .figcap{text-align:center;color:#94a3b8;font-size:12.5px;margin-top:8px;padding-top:8px;
+    border-top:1px dashed #e2e8f0;line-height:1.7}
+  .figcap b{color:#48546b}
+  @media (max-width:720px){
+    body{font-size:15px;padding:20px 12px 60px}
+    h1{font-size:24px}
+    .lede{font-size:14px}
+    h2{font-size:14px;margin:26px 0 8px}
+    h3{font-size:15.5px}
+    .cap{font-size:13px}
+    .card{padding:14px 13px 12px}
+    p,li,td,th,code,.cap,.kbd,.formula{overflow-wrap:anywhere;word-break:break-word}
+    table.mini{font-size:13.5px}
+    .formula{font-size:13.5px}
+    .calcbar{flex-direction:column;align-items:stretch}
+    .calcbar label{flex:1}
+    .calcbar input,.calcbar select{width:100%;min-width:0;font-size:15px}
+    .calcbar button{width:100%}
+    .kpi4 b{font-size:20px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>把模型算成一个数</h1>
+<p class="lede">拆算子 → 每个算子做屋顶线 → 按形状修正效率 → 并行与通信 → 装配成时延。<b>每个数字都能往回追。</b>本页所有表格与曲线由内置引擎现场计算——改第 11 节的输入直接出数。</p>
+
+<div class="linkbar">
+  这一页讲<b>怎么算</b>。姊妹页「架构层框架：先定位，再优化」给的是<b>该不该做某个优化、还能剩多少空间</b>的决策树与收益上界——两边合起来是完整的估算工作流。
+</div>
+
+<!-- ========================= 总览 ========================= -->
+<h2>0 · 一条链路</h2>
+<div class="card">
+  <svg viewBox="0 0 1040 170" role="img" aria-label="建模链路">
+    <defs>
+      <marker id="ar" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 z" fill="#94a3b8"/>
+      </marker>
+    </defs>
+    <rect x="6" y="44" width="148" height="76" rx="11" fill="#eef2f8" stroke="#e2e8f0"/>
+    <text class="t b" x="80" y="74" text-anchor="middle">模型配置</text>
+    <text class="t s" x="80" y="92" text-anchor="middle">层/头/专家/精度</text>
+    <text class="t mono" x="80" y="108" text-anchor="middle" fill="#2563eb">config.json</text>
+
+    <line x1="158" y1="82" x2="190" y2="82" stroke="#94a3b8" stroke-width="1.3" marker-end="url(#ar)"/>
+
+    <rect x="194" y="44" width="148" height="76" rx="11" fill="#eef2f8" stroke="#e2e8f0"/>
+    <text class="t b" x="268" y="74" text-anchor="middle">并行切分</text>
+    <text class="t s" x="268" y="92" text-anchor="middle">TP / PP / DP / CP</text>
+    <text class="t mono" x="268" y="108" text-anchor="middle" fill="#2563eb">每卡算什么</text>
+
+    <line x1="346" y1="82" x2="378" y2="82" stroke="#94a3b8" stroke-width="1.3" marker-end="url(#ar)"/>
+
+    <rect x="382" y="44" width="148" height="76" rx="11" fill="#eef2f8" stroke="#e2e8f0"/>
+    <text class="t b" x="456" y="74" text-anchor="middle">算子分解</text>
+    <text class="t s" x="456" y="92" text-anchor="middle">GEMM / Attn / MoE</text>
+    <text class="t mono" x="456" y="108" text-anchor="middle" fill="#2563eb">FLOPs + Bytes</text>
+
+    <line x1="534" y1="82" x2="566" y2="82" stroke="#94a3b8" stroke-width="1.3" marker-end="url(#ar)"/>
+
+    <rect x="570" y="34" width="180" height="96" rx="11" fill="rgba(37,99,235,.07)" stroke="#bfdbfe" stroke-width="1.4"/>
+    <text class="t b" x="660" y="62" text-anchor="middle" fill="#1d4ed8">单算子 Roofline</text>
+    <text class="t s" x="660" y="80" text-anchor="middle">t = max(算, 存) + 固定</text>
+    <text class="t mono" x="660" y="98" text-anchor="middle" fill="#1d4ed8">形状效率修正</text>
+    <text class="t s" x="660" y="116" text-anchor="middle">← 本文重点</text>
+
+    <line x1="754" y1="82" x2="786" y2="82" stroke="#94a3b8" stroke-width="1.3" marker-end="url(#ar)"/>
+
+    <rect x="790" y="44" width="244" height="76" rx="11" fill="#eef2f8" stroke="#e2e8f0"/>
+    <text class="t b" x="912" y="72" text-anchor="middle">装配 → 系统</text>
+    <text class="t mono" x="912" y="92" text-anchor="middle" fill="#2563eb">TTFT · TPOT · QPS</text>
+    <text class="t s" x="912" y="108" text-anchor="middle">PD 取 min(P, D, 连接器)</text>
+  </svg><div class="figcap"><b>图 1 · 一条链路</b>　模型配置 → 并行切分 → 算子分解 → 单算子 Roofline（本文重点）→ 装配成系统指标</div>
+
+</div>
+
+<!-- 溯源链 -->
+<div class="card">
+  <h3>溯源：一个 tok/s 是怎么退回来的</h3>
+  <svg viewBox="0 0 1040 210" role="img" aria-label="溯源链">
+    <g>
+      <rect x="6" y="16" width="196" height="54" rx="9" fill="#eef2f8" stroke="#e2e8f0"/>
+      <text class="t b" x="104" y="38" text-anchor="middle">系统吞吐</text>
+      <text class="t mono" x="104" y="57" text-anchor="middle" fill="#1d4ed8">tok/s = QPS × 385</text>
+
+      <rect x="222" y="16" width="196" height="54" rx="9" fill="#eef2f8" stroke="#e2e8f0"/>
+      <text class="t b" x="320" y="38" text-anchor="middle">系统 QPS</text>
+      <text class="t mono" x="320" y="57" text-anchor="middle" fill="#1d4ed8">min(P, D, 连接器)</text>
+
+      <rect x="438" y="16" width="196" height="54" rx="9" fill="#eef2f8" stroke="#e2e8f0"/>
+      <text class="t b" x="536" y="38" text-anchor="middle">单侧 QPS</text>
+      <text class="t mono" x="536" y="57" text-anchor="middle" fill="#1d4ed8">实例数 ÷ 阶段时延</text>
+
+      <rect x="654" y="16" width="196" height="54" rx="9" fill="#eef2f8" stroke="#e2e8f0"/>
+      <text class="t b" x="752" y="38" text-anchor="middle">阶段时延</text>
+      <text class="t mono" x="752" y="57" text-anchor="middle" fill="#1d4ed8">Σ 算子耗时</text>
+
+      <rect x="862" y="16" width="172" height="54" rx="9" fill="rgba(37,99,235,.07)" stroke="#bfdbfe"/>
+      <text class="t b" x="948" y="38" text-anchor="middle" fill="#1d4ed8">单算子耗时</text>
+      <text class="t mono" x="948" y="57" text-anchor="middle" fill="#1d4ed8">max(算,存)+固定</text>
+    </g>
+    <g>
+      <rect x="6" y="112" width="196" height="76" rx="9" fill="#fff" stroke="#e2e8f0"/>
+      <text class="t s" x="104" y="134" text-anchor="middle">↓ 输出 token 数</text>
+      <text class="t mono" x="104" y="154" text-anchor="middle" fill="#5b6b82">× 385</text>
+
+      <rect x="222" y="112" width="196" height="76" rx="9" fill="#fff" stroke="#e2e8f0"/>
+      <text class="t s" x="320" y="134" text-anchor="middle">↓ 取瓶颈侧</text>
+      <text class="t mono" x="320" y="154" text-anchor="middle" fill="#5b6b82">Prefill 还是 Decode</text>
+
+      <rect x="438" y="112" width="196" height="76" rx="9" fill="#fff" stroke="#e2e8f0"/>
+      <text class="t s" x="536" y="134" text-anchor="middle">↓ 除以阶段时延</text>
+      <text class="t mono" x="536" y="154" text-anchor="middle" fill="#5b6b82">TTFT / TPOT 约束</text>
+
+      <rect x="654" y="112" width="196" height="76" rx="9" fill="#fff" stroke="#e2e8f0"/>
+      <text class="t s" x="752" y="134" text-anchor="middle">↓ 逐算子求和</text>
+      <text class="t mono" x="752" y="154" text-anchor="middle" fill="#5b6b82">含固定开销</text>
+
+      <rect x="862" y="112" width="172" height="76" rx="9" fill="#fff" stroke="#e2e8f0"/>
+      <text class="t s" x="948" y="134" text-anchor="middle">↓ 回到 FLOPs</text>
+      <text class="t mono" x="948" y="154" text-anchor="middle" fill="#5b6b82">× 形状效率</text>
+    </g>
+  </svg><div class="figcap"><b>图 2 · 溯源链</b>　任何一个 tok/s 都能沿六步退回单算子的 max(算, 存) + 固定开销</div>
+
+  <p class="cap">中间任何一环都能点开对账：算子页给 FLOPs、字节、形状效率、三段耗时，逐层可查。</p>
+</div>
+
+<!-- ========================= 输入 ========================= -->
+<h2>1 · 输入侧：模型怎么变成算子</h2>
+<div class="grid2">
+  <div class="card">
+    <h3>按层拆组</h3>
+    <p class="cap">不是所有层都一样。<b>稠密层、MoE 层、稀疏注意力层</b>的算子集和成本差一个量级。</p>
+    <svg viewBox="0 0 500 150" role="img" aria-label="layer groups">
+      <g>
+        <rect x="10" y="34" width="46" height="44" rx="5" fill="#bfdbfe" stroke="#93c5fd"/>
+        <text class="t s" x="33" y="60" text-anchor="middle">L0</text>
+        <text class="t s" x="33" y="106" text-anchor="middle" fill="#1d4ed8">dense</text>
+
+        <rect x="62" y="34" width="46" height="44" rx="5" fill="#c7e9d8" stroke="#a7e0c0"/>
+        <rect x="114" y="34" width="46" height="44" rx="5" fill="#c7e9d8" stroke="#a7e0c0"/>
+        <rect x="166" y="34" width="46" height="44" rx="5" fill="#c7e9d8" stroke="#a7e0c0"/>
+        <rect x="218" y="34" width="46" height="44" rx="5" fill="#c7e9d8" stroke="#a7e0c0"/>
+        <text class="t s" x="190" y="60" text-anchor="middle">L1 – L4</text>
+        <text class="t s" x="190" y="106" text-anchor="middle" fill="#0a7d46">MoE + 稀疏注意力</text>
+
+        <rect x="274" y="34" width="46" height="44" rx="5" fill="#c7e9d8" stroke="#a7e0c0"/>
+        <rect x="326" y="34" width="46" height="44" rx="5" fill="#c7e9d8" stroke="#a7e0c0"/>
+        <text class="t s" x="352" y="60" text-anchor="middle">…</text>
+
+        <rect x="386" y="34" width="46" height="44" rx="5" fill="#f1d9b3" stroke="#e0bd85"/>
+        <rect x="438" y="34" width="46" height="44" rx="5" fill="#f1d9b3" stroke="#e0bd85"/>
+        <text class="t s" x="458" y="60" text-anchor="middle">L42</text>
+        <text class="t s" x="434" y="106" text-anchor="middle" fill="#8a5200">含 KV 压缩</text>
+      </g>
+      <text class="t s" x="10" y="132">层类型由 config 的 layer_types / mlp_layer_types 决定，不是猜的</text>
+    </svg><div class="figcap"><b>图 3 · 层类型分组</b>　稠密层与 MoE 层的算子集差一个量级；分组来自 config 的 layer_types，不是猜的</div>
+
+  </div>
+
+  <div class="card">
+    <h3>每层拆成算子</h3>
+    <p class="cap">每层固定拆成十来个小算子，每个都有自己的 FLOPs 与字节。</p>
+    <svg viewBox="0 0 500 150" role="img" aria-label="ops per layer">
+      <g class="t s">
+        <rect x="10" y="16" width="86" height="26" rx="6" fill="#eef2f8" stroke="#cbd5e1"/>
+        <text x="53" y="33" text-anchor="middle">RMSNorm</text>
+
+        <rect x="102" y="16" width="86" height="26" rx="6" fill="#dbeafe" stroke="#93c5fd"/>
+        <text x="145" y="33" text-anchor="middle">QKV 投影</text>
+
+        <rect x="194" y="16" width="86" height="26" rx="6" fill="#dbeafe" stroke="#93c5fd"/>
+        <text x="237" y="33" text-anchor="middle">Indexer</text>
+
+        <rect x="286" y="16" width="86" height="26" rx="6" fill="#dcf0e5" stroke="#a7e0c0"/>
+        <text x="329" y="33" text-anchor="middle">Attention</text>
+
+        <rect x="378" y="16" width="86" height="26" rx="6" fill="#dbeafe" stroke="#93c5fd"/>
+        <text x="421" y="33" text-anchor="middle">O 投影</text>
+
+        <rect x="10" y="52" width="86" height="26" rx="6" fill="#eef2f8" stroke="#cbd5e1"/>
+        <text x="53" y="69" text-anchor="middle">RMSNorm</text>
+
+        <rect x="102" y="52" width="86" height="26" rx="6" fill="#f5e3c3" stroke="#e0bd85"/>
+        <text x="145" y="69" text-anchor="middle">Router</text>
+
+        <rect x="194" y="52" width="86" height="26" rx="6" fill="#f5e3c3" stroke="#e0bd85"/>
+        <text x="237" y="69" text-anchor="middle">Dispatch</text>
+
+        <rect x="286" y="52" width="86" height="26" rx="6" fill="#f5e3c3" stroke="#e0bd85"/>
+        <text x="329" y="69" text-anchor="middle">专家 GEMM</text>
+
+        <rect x="378" y="52" width="86" height="26" rx="6" fill="#f5e3c3" stroke="#e0bd85"/>
+        <text x="421" y="69" text-anchor="middle">Combine</text>
+      </g>
+      <text class="t s" x="10" y="104" fill="#1d4ed8">蓝 = 计算受限</text>
+      <text class="t s" x="120" y="104" fill="#0a7d46">绿 = 带宽受限</text>
+      <text class="t s" x="230" y="104" fill="#8a5200">琥珀 = 通信/路由</text>
+      <text class="t s" x="10" y="128">融合开关会把相邻算子拼成一个 kernel，省的是固定开销</text>
+    </svg><div class="figcap"><b>图 4 · 每层算子拆分</b>　蓝 = 计算受限、绿 = 带宽受限、琥珀 = 通信 / 路由；融合开关省的是固定开销</div>
+
+  </div>
+</div>
+
+<!-- ========================= 单算子 ========================= -->
+<h2>2 · 单算子：三段时间</h2>
+<div class="grid2">
+  <div class="card">
+    <h3>屋顶线：取低的那条</h3>
+    <p class="cap">算力给天花板，带宽给斜率。<b>两条线取低</b>就是本体耗时。</p>
+    <svg viewBox="0 0 500 250" role="img" aria-label="roofline">
+      <line class="ax" x1="52" y1="206" x2="470" y2="206"/>
+      <line class="ax" x1="52" y1="206" x2="52" y2="22"/>
+      <line class="gl" x1="52" y1="136" x2="470" y2="136"/>
+      <line class="gl" x1="52" y1="79" x2="470" y2="79"/>
+      <line x1="52" y1="206" x2="286" y2="52" stroke="#0f9d58" stroke-width="2.6"/>
+      <line x1="286" y1="52" x2="470" y2="52" stroke="#2563eb" stroke-width="2.6"/>
+      <circle cx="286" cy="52" r="4" fill="#1b2430"/>
+      <text class="t mono" x="292" y="44" fill="#1b2430">拐点</text>
+      <text class="t" x="86" y="152" fill="#0a7d46" font-weight="600">访存受限</text>
+      <text class="t s" x="86" y="176">Decode · KV 读 · Norm</text>
+      <text class="t" x="366" y="92" fill="#2563eb" font-weight="600">算力受限</text>
+      <text class="t s" x="366" y="118">Prefill · 大 GEMM</text>
+      <circle cx="126" cy="172" r="4.5" fill="#0a7d46" stroke="#fff" stroke-width="1.5"/>
+      <circle cx="404" cy="64" r="4.5" fill="#2563eb" stroke="#fff" stroke-width="1.5"/>
+      <text class="t s" x="52" y="224">算术强度（FLOP / Byte）→</text>
+    </svg><div class="figcap"><b>图 5 · Roofline</b>　算力给天花板、带宽给斜率，取低的那条就是本体耗时；Prefill 在右段、Decode 在左段</div>
+
+    <p class="cap">同一模型，<b>Prefill 在右段、Decode 在左段</b>——这就是两个阶段优化手段完全不同的原因。</p>
+  </div>
+
+  <div class="card">
+    <h3>本体取 max，开销取加</h3>
+    <p class="cap">计算与访存是同一 kernel 的两条流水，<b>能重叠 → 取大</b>；派发与填充在 kernel 外，<b>盖不住 → 相加</b>。</p>
+    <svg viewBox="0 0 500 250" role="img" aria-label="three parts">
+      <text class="t b" x="14" y="30">① 本体 = max</text>
+      <rect x="14" y="40" width="236" height="22" rx="4" fill="#2563eb"/>
+      <text class="t" x="132" y="55" text-anchor="middle" style="fill:#fff" font-weight="600">t_compute</text>
+      <rect x="14" y="66" width="148" height="22" rx="4" fill="#0a7d46"/>
+      <text class="t" x="88" y="81" text-anchor="middle" style="fill:#fff" font-weight="600">t_mem</text>
+      <path d="M262 40 L262 88" stroke="#94a3b8" stroke-dasharray="3 3"/>
+      <rect x="288" y="54" width="118" height="22" rx="4" fill="#2563eb" opacity=".85"/>
+      <text class="t" x="347" y="69" text-anchor="middle" style="fill:#fff" font-weight="600">= t_compute</text>
+
+      <text class="t b" x="14" y="126">② 固定开销 = 加</text>
+      <rect x="14" y="136" width="406" height="22" rx="4" fill="#2563eb" opacity=".85"/>
+      <text class="t" x="217" y="151" text-anchor="middle" style="fill:#fff" font-weight="600">t_body（上一步结果）</text>
+      <rect x="14" y="162" width="44" height="22" rx="4" fill="#d9a441"/>
+      <text class="t s" x="36" y="177" text-anchor="middle" style="fill:#141c28" font-weight="600">fix</text>
+      <text class="t s" x="66" y="177">launch + 流水填充 + 算子头尾下限</text>
+
+      <text class="t b" x="14" y="214">③ 融合收益从哪来</text>
+      <text class="t s" x="14" y="232">N 个 kernel → 1 个：固定开销从 N 份变 1 份</text>
+    </svg><div class="figcap"><b>图 6 · 单算子三段</b>　本体取 max（计算与访存可重叠）、固定开销取加（kernel 外盖不住）、融合收益只来自固定开销 N → 1</div>
+
+    <p class="cap">所以<b>融合不省计算量，只省固定开销</b>——这也是小算子密集的 Decode 阶段收益最大的原因。</p>
+  </div>
+</div>
+
+<!-- 三类算子 -->
+<div class="grid3">
+  <div class="card">
+    <h3>稠密 GEMM</h3>
+    <svg viewBox="0 0 340 150" role="img" aria-label="gemm">
+      <rect x="18" y="26" width="74" height="74" fill="#dbeafe" stroke="#93c5fd"/>
+      <text class="t s" x="55" y="68" text-anchor="middle">M × K</text>
+      <text class="t" x="98" y="68" text-anchor="middle">×</text>
+      <rect x="112" y="26" width="74" height="74" fill="#dcf0e5" stroke="#a7e0c0"/>
+      <text class="t s" x="149" y="68" text-anchor="middle">K × N</text>
+      <text class="t" x="192" y="68" text-anchor="middle">=</text>
+      <rect x="206" y="26" width="74" height="74" fill="#f1d9b3" stroke="#e0bd85"/>
+      <text class="t s" x="243" y="68" text-anchor="middle">M × N</text>
+      <text class="t mono" x="18" y="126" fill="#1d4ed8">t = FLOPs /(峰值×shapeEff)</text>
+    </svg><div class="figcap"><b>图 7 · 稠密 GEMM</b>　t = FLOPs /（峰值 × shapeEff），形状效率 = tile 量化 × K 深度 × M 行数</div>
+
+    <p class="cap">形状效率 = tile 量化 × K 深度 × M 行数。</p>
+  </div>
+
+  <div class="card">
+    <h3>注意力：三段串行</h3>
+    <svg viewBox="0 0 340 150" role="img" aria-label="attention">
+      <rect x="10" y="30" width="72" height="34" rx="6" fill="#dbeafe" stroke="#93c5fd"/>
+      <text class="t s" x="46" y="51" text-anchor="middle">QK^T</text>
+      <path d="M86 47 L100 47" stroke="#94a3b8" marker-end="url(#ar)"/>
+      <rect x="104" y="30" width="72" height="34" rx="6" fill="#f1d9b3" stroke="#e0bd85"/>
+      <text class="t s" x="140" y="51" text-anchor="middle">softmax</text>
+      <path d="M180 47 L194 47" stroke="#94a3b8" marker-end="url(#ar)"/>
+      <rect x="198" y="30" width="72" height="34" rx="6" fill="#dcf0e5" stroke="#a7e0c0"/>
+      <text class="t s" x="234" y="51" text-anchor="middle">× V</text>
+      <text class="t s" x="10" y="90">QK / PV 用窄维实测曲线</text>
+      <text class="t s" x="10" y="108">softmax：每个 score 约 5 次向量操作</text>
+      <text class="t s" x="10" y="126" fill="#8a5200">再乘融合 kernel 实现效率（MLA 0.51 / FA 0.61）</text>
+    </svg><div class="figcap"><b>图 8 · 注意力三段</b>　QK^T → softmax → ×V 三段串行，不能当一个 GEMM 算——否则会漏掉 softmax</div>
+
+    <p class="cap">不能当一个 GEMM 算——否则会漏掉 softmax。</p>
+  </div>
+
+  <div class="card">
+    <h3>MoE：行填充浪费</h3>
+    <svg viewBox="0 0 340 150" role="img" aria-label="moe">
+      <rect x="14" y="24" width="150" height="86" rx="4" fill="#fafafa" stroke="#cbd5e1"/>
+      <g fill="#a7e0c0">
+        <rect x="18" y="28" width="142" height="14" rx="2"/>
+        <rect x="18" y="46" width="142" height="14" rx="2" fill="#dff3e8"/>
+        <rect x="18" y="64" width="142" height="14" rx="2" fill="#dff3e8"/>
+      </g>
+      <text class="t s" x="89" y="39" text-anchor="middle">真实 6 行 token</text>
+      <text class="t s" x="89" y="120" text-anchor="middle">但 tile 是 128 行</text>
+      <text class="t mono" x="186" y="56" fill="#c62f2f">6 / 128 ≈ 5%</text>
+      <text class="t s" x="186" y="76">行方向利用率</text>
+      <text class="t s" x="186" y="98">decode 时每专家</text>
+      <text class="t s" x="186" y="114">只有几行 token</text>
+    </svg><div class="figcap"><b>图 9 · MoE 行填充</b>　真实 6 行 token 对 128 行 tile，行方向利用率约 5%——Decode 阶段 MoE 效率远低于 Prefill 的根因</div>
+
+    <p class="cap">这是 Decode 阶段 MoE 效率远低于 Prefill 的根因。</p>
+  </div>
+</div>
+
+<!-- 形状效率曲线 -->
+<div class="card">
+  <h3>形状效率曲线（左图由引擎现场计算）</h3>
+  <div class="grid2">
+    <div>
+      <svg id="curveTile" viewBox="0 0 480 250" role="img" aria-label="shape efficiency"></svg><div class="figcap"><b>图 10 · 形状效率曲线</b>　M 越小 / K 越浅效率越低（N=4096，32 核），曲线由引擎 tileEff 现场绘制</div>
+
+      <p class="cap" style="text-align:center">M 越小 / K 越浅 → 效率越低（N=4096，32 核）</p>
+    </div>
+    <div>
+      <svg id="curveNarrow" viewBox="0 0 480 250" role="img" aria-label="narrow gemm"></svg><div class="figcap"><b>图 11 · 窄维 GEMM 实测拟合</b>　950DT 实测点 + 拟合曲线：维数越窄有效效率越低（0.70 ~ 1.00×）</div>
+
+      <p class="cap" style="text-align:center">窄维 GEMM 实测点 + 拟合曲线（950DT）</p>
+    </div>
+  </div>
+  <div class="formula">shapeEff = parEff(尾块) × kEff(1−0.10·e^−k/96) × mEff(1−0.12·e^−m/16)</div>
+</div>
+
+<!-- 访存 -->
+<h2>3 · 访存：两条路取长的一条</h2>
+<div class="grid2">
+  <div class="card">
+    <h3>HBM 与 L2 竞争</h3>
+    <p class="cap">tile 之间会重复读，<b>重复落在 L2</b>，只有首次装入走 HBM。谁慢听谁。</p>
+    <svg viewBox="0 0 500 230" role="img" aria-label="memory">
+      <text class="t b" x="12" y="28">HBM 路径</text>
+      <rect x="12" y="38" width="140" height="20" rx="4" fill="#2563eb"/>
+      <text class="t s" x="82" y="52" text-anchor="middle" style="fill:#fff">唯一字节</text>
+      <text class="t s" x="162" y="52">÷ (HBM 带宽 × 行宽效率)</text>
+
+      <text class="t b" x="12" y="92">L2 路径</text>
+      <rect x="12" y="102" width="330" height="20" rx="4" fill="#0a7d46"/>
+      <text class="t s" x="177" y="116" text-anchor="middle" style="fill:#fff">tiles × (A_tile + B_tile + C_tile)</text>
+      <text class="t s" x="352" y="116">÷ L2 带宽</text>
+
+      <line x1="12" y1="146" x2="470" y2="146" stroke="#e2e8f0"/>
+      <text class="t b" x="12" y="172">取较小者承认复用</text>
+      <text class="t mono" x="12" y="192" fill="#1d4ed8">min( tile 全重读 , 唯一流量 + kPanel × C )</text>
+      <text class="t mono" x="12" y="214" fill="#1d4ed8">t_mem = max(t_HBM , t_L2)</text>
+    </svg><div class="figcap"><b>图 12 · 访存两条路</b>　HBM 唯一字节与 L2 tile 重读取 max——tile 间重复读落在 L2，只有首次装入走 HBM</div>
+
+  </div>
+
+  <div class="card">
+    <h3>L2 复用：为什么不能按零复用算</h3>
+    <p class="cap">旧模型假设每个输出 tile 都重读 A/B，<b>对能装进 L2 的权重会高估访存 20%+</b>。</p>
+    <svg viewBox="0 0 500 230" role="img" aria-label="l2 reuse">
+      <text class="t s" x="12" y="22">零复用假设（高估）</text>
+      <g>
+        <rect x="12" y="32" width="60" height="18" rx="3" fill="#e7eefb" stroke="#93c5fd"/>
+        <rect x="76" y="32" width="60" height="18" rx="3" fill="#e7eefb" stroke="#93c5fd"/>
+        <rect x="140" y="32" width="60" height="18" rx="3" fill="#e7eefb" stroke="#93c5fd"/>
+        <text class="t s" x="222" y="45">→ 每个 tile 各读一次 A/B</text>
+      </g>
+      <text class="t s" x="12" y="82">按 K 分块（真实）</text>
+      <g>
+        <rect x="12" y="92" width="150" height="18" rx="3" fill="#dcf0e5" stroke="#a7e0c0"/>
+        <text class="t s" x="87" y="105" text-anchor="middle">A/B 一次装入</text>
+        <rect x="168" y="92" width="60" height="18" rx="3" fill="#f1d9b3" stroke="#e0bd85"/>
+        <text class="t s" x="198" y="105" text-anchor="middle">C 第1趟</text>
+        <rect x="232" y="92" width="60" height="18" rx="3" fill="#f1d9b3" stroke="#e0bd85"/>
+        <text class="t s" x="262" y="105" text-anchor="middle">C 第2趟</text>
+        <text class="t s" x="302" y="105">→ kPanel 趟累加</text>
+      </g>
+      <text class="t mono" x="12" y="152" fill="#1d4ed8">kPanel = ceil( A/B 字节 ÷ L2 容量 )</text>
+      <text class="t s" x="12" y="180">权重装得下 L2 时 kPanel=1，几乎不重读；</text>
+      <text class="t s" x="12" y="198">装不下时按趟数线性增加，模型自动退化。</text>
+      <text class="t s" x="12" y="220" fill="#8a5200">行宽越窄，有效带宽越低（0.70 ~ 1.00×）</text>
+    </svg><div class="figcap"><b>图 13 · L2 复用</b>　零复用假设对能装进 L2 的权重会高估访存 20%+；按 K 分块后 kPanel=1 几乎不重读</div>
+
+  </div>
+</div>
+
+<!-- ========================= 并行与通信 ========================= -->
+<h2>4 · 并行与通信</h2>
+<div class="card">
+  <h3>并行改变的是形状，不是简单除以卡数</h3>
+  <p class="cap">同一个 O 投影，TP 越大每卡 GEMM 越窄，<b>形状效率跟着掉</b>。下图按引擎的 <span class="kbd">tileEff</span> 现场算。</p>
+  <div class="grid2">
+    <div>
+      <svg id="tpEff" viewBox="0 0 480 220" role="img" aria-label="tp efficiency"></svg>
+    </div>
+    <div>
+      <svg viewBox="0 0 480 220" role="img" aria-label="parallel modes">
+        <text class="t s" x="10" y="16">TP 切头：GEMM 变窄，每层多一次 AllReduce</text>
+        <g>
+          <rect x="10" y="26" width="106" height="30" rx="6" fill="#eef2f8" stroke="#cbd5e1"/>
+          <text class="t s" x="63" y="45" text-anchor="middle">卡0 · 16 头</text>
+          <rect x="122" y="26" width="106" height="30" rx="6" fill="#eef2f8" stroke="#cbd5e1"/>
+          <text class="t s" x="175" y="45" text-anchor="middle">卡1 · 16 头</text>
+          <rect x="234" y="26" width="106" height="30" rx="6" fill="#eef2f8" stroke="#cbd5e1"/>
+          <text class="t s" x="287" y="45" text-anchor="middle">卡2 · 16 头</text>
+          <rect x="346" y="26" width="106" height="30" rx="6" fill="#eef2f8" stroke="#cbd5e1"/>
+          <text class="t s" x="399" y="45" text-anchor="middle">卡3 · 16 头</text>
+        </g>
+        <text class="t s" x="10" y="84">DP 复制：形状不变，只增实例</text>
+        <g>
+          <rect x="10" y="94" width="106" height="30" rx="6" fill="#dff3e8" stroke="#a7e0c0"/>
+          <text class="t s" x="63" y="113" text-anchor="middle">完整副本</text>
+          <rect x="122" y="94" width="106" height="30" rx="6" fill="#dff3e8" stroke="#a7e0c0"/>
+          <text class="t s" x="175" y="113" text-anchor="middle">完整副本</text>
+          <rect x="234" y="94" width="106" height="30" rx="6" fill="#dff3e8" stroke="#a7e0c0"/>
+          <text class="t s" x="287" y="113" text-anchor="middle">完整副本</text>
+          <rect x="346" y="94" width="106" height="30" rx="6" fill="#dff3e8" stroke="#a7e0c0"/>
+          <text class="t s" x="399" y="113" text-anchor="middle">完整副本</text>
+        </g>
+        <text class="t s" x="10" y="152">PCP 切序列：缩短单请求 prefill → 降 TTFT</text>
+        <g>
+          <rect x="10" y="162" width="442" height="16" rx="3" fill="#eef2f8" stroke="#cbd5e1"/>
+          <rect x="10" y="162" width="110" height="16" rx="3" fill="#bfdbfe"/>
+          <rect x="120" y="162" width="110" height="16" fill="#93c5fd"/>
+          <rect x="230" y="162" width="110" height="16" fill="#60a5fa"/>
+          <rect x="340" y="162" width="112" height="16" rx="3" fill="#3b82f6"/>
+        </g>
+        <text class="t s" x="10" y="196" fill="#c62f2f">所有 PL 维度都增加通信，TP 与 PCP 尤其明显</text>
+      </svg><div class="figcap"><b>图 14 · 并行模式</b>　TP 切头：GEMM 变窄每层多一次 AllReduce；DP 复制：形状不变只增实例；PCP 切序列：降 TTFT</div>
+
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h3>通信：按拓扑分层，各层并行不相加</h3>
+  <svg viewBox="0 0 1040 250" role="img" aria-label="topology">
+    <rect x="10" y="16" width="1000" height="34" rx="8" fill="#f3f6fb" stroke="#e2e8f0"/>
+    <text class="t b" x="24" y="38">Scale-Out</text>
+    <text class="t s" x="110" y="38">跨集群 / IB / RoCE · 按组数递减固定开销</text>
+
+    <rect x="40" y="60" width="940" height="34" rx="8" fill="#eaf1fd" stroke="#cfe0f7"/>
+    <text class="t b" x="54" y="82">SuperPod</text>
+    <text class="t s" x="140" y="82">跨 PoD CLOS · 外层可绕行回传内层流量</text>
+
+    <rect x="70" y="104" width="880" height="34" rx="8" fill="#e3edfc" stroke="#bcd6f5"/>
+    <text class="t b" x="84" y="126">PoD</text>
+    <text class="t s" x="128" y="126">64 卡内 CLOS · 域内分流</text>
+
+    <rect x="100" y="148" width="820" height="34" rx="8" fill="#dbeafe" stroke="#93c5fd"/>
+    <text class="t b" x="114" y="170">FullMesh</text>
+    <text class="t s" x="190" y="170">HCCS / 灵衢全互联 —— 昇腾首层是直连，不是交换</text>
+
+    <text class="t s" x="10" y="206">单层耗时 = hops·RTT/2 + RTT/2 + (chunks−1)·t_chunk + f(n)·S / BW_eff</text>
+    <text class="t s" x="10" y="226">总耗时 = max(各层) —— 各层并行，不能相加</text>
+    <text class="t s" x="10" y="246" fill="#8a5200">BW_eff = min(链路带宽, PPS × MTU) × η　·　f(n) 按 AllReduce / AllToAll / Broadcast 取流量系数</text>
+  </svg><div class="figcap"><b>图 15 · 通信拓扑分层</b>　Scale-Out / SuperPod / PoD / FullMesh 四层；总耗时 = max(各层)，各层并行不能相加</div>
+
+</div>
+
+<!-- ========================= 装配 ========================= -->
+<h2>5 · 装配：从算子到端到端</h2>
+<div class="card">
+  <h3>时间轴</h3>
+  <p class="cap"><b>TTFT</b> 跨 Prefill + KV + 第一步 Decode；<b>TPOT</b> 是相邻 token 间隔，投机解码会把每步产出摊成多个 token。</p>
+  <svg viewBox="0 0 1040 180" role="img" aria-label="timeline">
+    <line x1="20" y1="118" x2="1020" y2="118" stroke="#cbd5e1"/>
+    <rect x="20" y="94" width="250" height="24" rx="5" fill="#2563eb"/>
+    <text class="t s" x="145" y="110" text-anchor="middle" style="fill:#fff" font-weight="600">Prefill（20k token）</text>
+    <rect x="278" y="94" width="42" height="24" rx="5" fill="#7c3aed"/>
+    <text class="t s" x="299" y="110" text-anchor="middle" style="fill:#fff">KV</text>
+    <g>
+      <rect x="328" y="94" width="16" height="24" rx="3" fill="#0a7d46"/>
+      <rect x="352" y="94" width="16" height="24" rx="3" fill="#0a7d46"/>
+      <rect x="376" y="94" width="16" height="24" rx="3" fill="#0a7d46"/>
+      <rect x="400" y="94" width="16" height="24" rx="3" fill="#0a7d46"/>
+      <text class="t s" x="386" y="110" text-anchor="middle" style="fill:#fff">···</text>
+      <rect x="960" y="94" width="16" height="24" rx="3" fill="#0a7d46"/>
+    </g>
+    <text class="t s" x="680" y="110" text-anchor="middle">Decode 385 步</text>
+    <path d="M20 74 L20 62 L344 62 L344 74" fill="none" stroke="#2563eb"/>
+    <text class="t b" x="182" y="54" text-anchor="middle" fill="#2563eb">TTFT</text>
+    <path d="M352 82 L352 72 L368 72 L368 82" fill="none" stroke="#0f9d58"/>
+    <text class="t b" x="452" y="70" fill="#0a7d46">TPOT = 单步时延 ÷ 每步 token 数</text>
+    <text class="t s" x="20" y="150">尾延迟另算：chunked prefill 下最后一个请求要等前面所有 chunk；</text>
+    <text class="t s" x="20" y="168">排队用 M/M/1：p99 等待 = 4.605 / (μ(1−ρ))，ρ = 到达率 ÷ 服务率</text>
+  </svg><div class="figcap"><b>图 16 · 时间轴</b>　TTFT 跨 Prefill + KV + 首步 Decode；TPOT = 单步时延 ÷ 每步产出 token</div>
+
+</div>
+
+<div class="grid2">
+  <div class="card">
+    <h3>显存账本（现场计算）</h3>
+    <p class="cap">能不能放得下，决定 batch 上限，进而决定并发。下面这张是真实的 P8D8 单卡占用。</p>
+    <div id="ledger"><p class="cap">计算中…</p></div>
+  </div>
+
+  <div class="card">
+    <h3>PD 分离：取三个上限的最小值</h3>
+    <p class="cap">加卡加到非瓶颈侧<b>没有任何收益</b>，这是容量规划里最容易踩的坑。</p>
+    <svg viewBox="0 0 460 230" role="img" aria-label="pd min">
+      <line class="ax" x1="46" y1="188" x2="440" y2="188"/>
+      <rect x="86" y="60" width="66" height="128" rx="4" fill="#2563eb"/>
+      <text class="t s" x="119" y="52" text-anchor="middle" fill="#2563eb">P 侧</text>
+      <rect x="196" y="132" width="66" height="56" rx="4" fill="#0a7d46"/>
+      <text class="t s" x="229" y="124" text-anchor="middle" fill="#0a7d46">D 侧</text>
+      <rect x="306" y="112" width="66" height="76" rx="4" fill="#7c3aed"/>
+      <text class="t s" x="339" y="104" text-anchor="middle" fill="#7c3aed">连接器</text>
+      <line x1="46" y1="132" x2="440" y2="132" stroke="#c62f2f" stroke-dasharray="5 4" stroke-width="1.6"/>
+      <text class="t b" x="440" y="26" text-anchor="end" style="fill:#c62f2f">系统 QPS = 最矮的那根</text>
+      <text class="t s" x="46" y="206">QPS →</text>
+      <text class="t s" x="86" y="216">谁最矮，谁决定系统能力</text>
+    </svg><div class="figcap"><b>图 17 · PD 分离取最小</b>　系统 QPS = min(P 侧, D 侧, 连接器)——谁最矮谁决定系统能力</div>
+
+  </div>
+</div>
+
+<!-- ========================= 口径 ========================= -->
+<h2>6 · 三种口径</h2>
+<div class="card">
+  <svg viewBox="0 0 1040 170" role="img" aria-label="modes">
+    <rect x="10" y="20" width="326" height="120" rx="10" fill="#eef2f8" stroke="#e2e8f0"/>
+    <text class="t b" x="28" y="46">理论极限</text>
+    <text class="t s" x="28" y="68">效率取协议 / ISA 上限，不含任何标定</text>
+    <text class="t mono" x="28" y="90" fill="#1d4ed8">t = launch + max(算, 存)</text>
+    <text class="t s" x="28" y="116">用途：性能上界，判断还有多少空间</text>
+
+    <rect x="350" y="20" width="326" height="120" rx="10" fill="rgba(37,99,235,.07)" stroke="#bfdbfe"/>
+    <text class="t b" x="368" y="46" fill="#1d4ed8">校准预期</text>
+    <text class="t s" x="368" y="68">叠加实测标定的形状效率与 kernel 效率</text>
+    <text class="t mono" x="368" y="90" fill="#1d4ed8">+ shapeEff(kernelEff)</text>
+    <text class="t s" x="368" y="116">用途：贴近真实，做容量规划</text>
+
+    <rect x="690" y="20" width="326" height="120" rx="10" fill="#f7f7f7" stroke="#e2e8f0"/>
+    <text class="t b" x="708" y="46">实测对比</text>
+    <text class="t s" x="708" y="68">只用于验证，<tspan fill="#c62f2f">不回写估算链路</tspan></text>
+    <text class="t mono" x="708" y="90" fill="#1d4ed8">bench → measured.js</text>
+    <text class="t s" x="708" y="116">用途：看偏差，不参与计算</text>
+    <text class="t s" x="10" y="160">切换口径时结果必须带溯源信息，避免把「理论极限」当成「实测」</text>
+  </svg><div class="figcap"><b>图 18 · 三种口径</b>　理论极限 / 校准预期 / 实测对比——实测只用于验证，不回写估算链路</div>
+
+</div>
+
+<!-- ========================= 算例 ========================= -->
+<h2>7 · 拿真算子对一遍</h2>
+<div class="card">
+  <p class="cap" style="margin-top:0">不是示意数据：页面加载时<b>真的调用引擎</b>跑 DeepSeek-V4 Flash / 950DT 8 卡 / 2 万上下文的 <b>decode 单步</b>（batch 104），逐算子列出。选 decode 是因为它更贴近真实服务的稳态，也更能看出带宽瓶颈。</p>
+  <div id="worked"><p class="cap">计算中…</p></div>
+  <div class="legend">
+    <span class="c">计算 t_compute</span>
+    <span class="m">访存 t_mem</span>
+    <span class="f">固定开销 t_fixed</span>
+  </div>
+  <p class="cap">颜色比例就是瓶颈归属：<b>蓝 → 算力受限</b>，<b>绿 → 带宽受限</b>，<b>黄 → 开销主导</b>（小算子 / 没开融合）。</p>
+</div>
+
+<!-- ========================= 照这个算 ========================= -->
+<h2>8 · 照这个算：先收集这 7 个输入</h2>
+<div class="card">
+  <div class="figcap" style="border-top:none;padding-top:0;text-align:left"><b>表 1 · 估算前的输入清单</b>　每一项都给了「缺了怎么办」的替代口径</div>
+  <table class="mini">
+    <thead><tr><th style="width:16%">输入</th><th style="width:30%">要什么</th><th style="width:26%">从哪来</th><th>缺了怎么办</th></tr></thead>
+    <tbody>
+      <tr><td><b>模型结构</b></td><td>层数、hidden、头数、head_dim、专家数 / top-k、KV 形态</td><td>HF / ModelScope 的 <code class="kbd">config.json</code></td><td>用同代公开模型近似，并在结论里标注「估算」</td></tr>
+      <tr><td><b>激活参数量</b></td><td>每个 token 真正参与计算的参数量（不是总参）</td><td>MoE 用 <code class="kbd">top_k × 专家大小 + 共享专家</code></td><td>稠密模型 = 总参数量</td></tr>
+      <tr><td><b>总参数量</b></td><td>决定 Decode 每步要读多少权重</td><td>官方发布值</td><td>按层结构反解</td></tr>
+      <tr><td><b>精度</b></td><td>权重 / 激活 / KV 各自的字节宽度</td><td>部署配置（MXFP4 权重 + MXFP8 激活 之类）</td><td>未知时按 BF16 算，再给一版低精度乐观值</td></tr>
+      <tr><td><b>硬件</b></td><td>单卡峰值算力、HBM 带宽、显存容量、互联带宽</td><td>厂商规格表</td><td>见下面「速查表」，内置常用芯片</td></tr>
+      <tr><td><b>部署形态</b></td><td>P / D 各几张卡、单机几张卡</td><td>部署方集群</td><td>单机卡数决定跨机通信是否要计入</td></tr>
+      <tr><td><b>负载</b></td><td>输入 token、输出 token、并发、前缀缓存命中率、SLO</td><td>业务侧</td><td>缓存命中率影响极大，必须问清楚</td></tr>
+    </tbody>
+  </table>
+  <div class="note3" style="margin-top:14px">
+    <div class="nb" style="border-left-color:#2563eb">
+      <h4 style="color:#2563eb">为什么激活参数量最关键</h4>
+      <p>它直接决定每个 token 要算多少 FLOPs。<b>总参数量决定权重读多少字节</b>，两者不能混。</p>
+    </div>
+    <div class="nb" style="border-left-color:#0f9d58">
+      <h4 style="color:#0a7d46">为什么缓存命中率最关键</h4>
+      <p>命中 97% 时 Prefill 只算 3% 的 token，系统直接从 Prefill 受限翻成 Decode 受限，<b>结论方向都会变</b>。</p>
+    </div>
+    <div class="nb" style="border-left-color:#8a5200">
+      <h4 style="color:#8a5200">为什么单机卡数必须问</h4>
+      <p>P/D 两侧都塞得进一台机器时，集合通信不出机；一旦跨机，AllToAll 走 Scale-Out，成本另一个量级。</p>
+    </div>
+  </div>
+</div>
+
+<!-- 六步公式 -->
+<h2>9 · 六步公式（每步都能手算）</h2>
+<div class="card">
+  <div class="figcap" style="border-top:none;padding-top:0;text-align:left"><b>表 2 · 六步手算公式与代入算例</b>　DeepSeek-V4 Flash / 950DT / P8D8 / 2 万输入 / 385 输出 / 97% 缓存</div>
+  <p class="cap" style="margin-top:0">下面每一步都给公式和代入算例，算的是 <b>DeepSeek-V4 Flash / 950DT / P8D8 / 2 万输入 / 385 输出 / 97% 缓存</b>。</p>
+  <table class="mini">
+    <thead><tr><th style="width:5%">步</th><th style="width:31%">公式</th><th style="width:34%">代入</th><th>得到</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><b>1</b></td>
+        <td>单 token FLOPs = <b>2 × 激活参数</b></td>
+        <td>2 × 13 B = 26 GFLOP</td>
+        <td class="n">26 GFLOP / token</td>
+      </tr>
+      <tr>
+        <td><b>2</b></td>
+        <td>Prefill 单请求 = <b>FLOPs ÷（TP 卡数 × 峰值 × MFU）</b></td>
+        <td>26 G × 600 tok ÷ (2 × 865 T × 25%)</td>
+        <td class="n">36 ms</td>
+      </tr>
+      <tr>
+        <td><b>3</b></td>
+        <td>Decode 单步 = <b>权重字节 ÷（卡数 × 带宽 × MBU）</b></td>
+        <td>142 GB ÷ (8 × 4000 GB/s × 60%)</td>
+        <td class="n">7.4 ms</td>
+      </tr>
+      <tr>
+        <td><b>4</b></td>
+        <td>TPOT = <b>单步 ÷ 每步产出 token</b></td>
+        <td>7.4 ms ÷ 1（不投机）</td>
+        <td class="n">7.4 ms</td>
+      </tr>
+      <tr>
+        <td><b>5</b></td>
+        <td>系统 QPS = <b>min(P 侧, D 侧, 连接器)</b></td>
+        <td>min(107, 28.4, ∞)</td>
+        <td class="n">28.4 req/s</td>
+      </tr>
+      <tr>
+        <td><b>6</b></td>
+        <td>吞吐 = <b>QPS × 输出 token</b></td>
+        <td>28.4 × 385</td>
+        <td class="n">10,934 tok/s</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="cap">
+    手算结果 <b>10.9 K tok/s</b>，引擎同场景给 <b>10.9 K tok/s</b>——量级对得上。
+    <b>MFU / MBU 是唯一需要经验的参数</b>：MoE+MLA 模型的 Prefill 取 20~30%、Decode 取 55~70%，详见下面的经验值表。
+  </p>
+</div>
+
+<!-- 两条法则 -->
+<h2>10 · 两条经验法则（能替代 80% 的精确计算）</h2>
+<div class="grid2">
+  <div class="card">
+    <h3>Prefill：算力受限</h3>
+    <div class="formula">t ≈ 2 · P_act · tokens / (N_TP · 峰值 · MFU)</div>
+    <svg viewBox="0 0 480 150" role="img" aria-label="prefill rule">
+      <rect x="10" y="24" width="230" height="26" rx="5" fill="#dbeafe" stroke="#93c5fd"/>
+      <text class="t s" x="125" y="41" text-anchor="middle">2 × 13 B × 20,000 tok</text>
+      <text class="t b" x="252" y="42">= 520 TFLOP</text>
+      <rect x="10" y="64" width="150" height="26" rx="5" fill="#dcf0e5" stroke="#a7e0c0"/>
+      <text class="t s" x="85" y="81" text-anchor="middle">2 卡 × 865 T × 25%</text>
+      <text class="t b" x="172" y="82">= 432 TFLOP/s</text>
+      <line x1="10" y1="108" x2="470" y2="108" stroke="#e2e8f0"/>
+      <text class="t mono" x="10" y="132" fill="#1d4ed8">520 / 432 = 1.2 s ← 全量 20k（无缓存）</text>
+    </svg>
+    <p class="cap"><b>注意分子里的卡数是 TP×PP，不是总卡数。</b>DP 只是多开副本，不会让单个请求变快。</p>
+  </div>
+
+  <div class="card">
+    <h3>Decode：带宽受限</h3>
+    <div class="formula">t ≈ 权重字节 / (N · 带宽 · MBU) + KV 读量 / (N · 带宽)</div>
+    <svg viewBox="0 0 480 150" role="img" aria-label="decode rule">
+      <rect x="10" y="24" width="210" height="26" rx="5" fill="#f5e3c3" stroke="#e0bd85"/>
+      <text class="t s" x="115" y="41" text-anchor="middle">284 B × 0.5 B/参数 = 142 GB</text>
+      <rect x="10" y="64" width="176" height="26" rx="5" fill="#dcf0e5" stroke="#a7e0c0"/>
+      <text class="t s" x="98" y="81" text-anchor="middle">8 卡 × 4000 GB/s × 60%</text>
+      <text class="t b" x="196" y="82">= 19.2 TB/s</text>
+      <line x1="10" y1="108" x2="470" y2="108" stroke="#e2e8f0"/>
+      <text class="t mono" x="10" y="132" fill="#1d4ed8">142 / 19.2 = 7.4 ms / 步</text>
+      <text class="t s" x="240" y="132">KV 项在 20k 上下文下同样显著</text>
+    </svg>
+    <p class="cap"><b>MoE 的坑：</b>batch 一上来几乎所有专家都被命中，读的是<b>全部权重</b>而不是激活权重。</p>
+  </div>
+</div>
+
+<!-- 速算器 -->
+<h2>11 · 算一算：给诉求，出数字</h2>
+<div class="card">
+  <p class="cap" style="margin-top:0">下面直接调引擎算，和 <code class="kbd">tools/eval-scenario.js</code> 同一套口径。改数字点「计算」即可。</p>
+  <div class="calcbar">
+    <label>模型<select id="cmodel"></select></label>
+    <label>芯片<select id="cchip"></select></label>
+    <label>P 卡<input id="cp" type="number" min="1" value="8"></label>
+    <label>D 卡<input id="cd" type="number" min="1" value="8"></label>
+    <label>输入 tok<input id="cprompt" type="number" min="1" value="20000"></label>
+    <label>输出 tok<input id="cout" type="number" min="1" value="385"></label>
+    <label>缓存命中<input id="ccache" type="number" min="0" max="1" step="0.01" value="0.97"></label>
+    <button id="cbtn">计算</button>
+  </div>
+  <div id="cresult"><p class="cap">点「计算」出结果…</p></div>
+</div>
+
+<!-- 速查表 -->
+<h2>12 · 速查表</h2>
+<div class="grid2">
+  <div class="card">
+    <h3>硬件（内置规格，现场生成）</h3>
+    <div id="chiptable"><p class="cap">…</p></div>
+  </div>
+  <div class="card">
+    <h3>经验参数</h3>
+    <div class="figcap" style="border-top:none;padding-top:0;text-align:left"><b>表 3 · 经验参数速查</b>　MFU / MBU 是唯一需要经验的参数</div>
+    <table class="mini">
+      <thead><tr><th>参数</th><th>取值</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>Prefill MFU</td><td class="n">20~30%</td><td>MoE + MLA + indexer</td></tr>
+        <tr><td>Prefill MFU（稠密）</td><td class="n">40~55%</td><td>纯大 GEMM</td></tr>
+        <tr><td>Decode MBU</td><td class="n">55~70%</td><td>权重读为主</td></tr>
+        <tr><td>Decode MBU（小 batch）</td><td class="n">30~45%</td><td>专家只命中少数</td></tr>
+        <tr><td>MXFP4 权重</td><td class="n">0.5 B/参数</td><td>含每 32 元素 1B scale</td></tr>
+        <tr><td>MXFP8 激活</td><td class="n">1.0 B/参数</td><td>同上</td></tr>
+        <tr><td>BF16</td><td class="n">2.0 B/参数</td><td>—</td></tr>
+        <tr><td>KV 每 token</td><td class="n">层数 × 头维 × 2 × 字节</td><td>MLA 只算单头</td></tr>
+        <tr><td>融合省的时间</td><td class="n">固定开销 N→1</td><td>不省计算量</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<!-- ========================= 完整走一遍 ========================= -->
+<h2>13 · 完整走一遍：从诉求到数字</h2>
+<div class="card">
+  <p class="cap" style="margin-top:0">
+    场景就用真实那一套：<b>DeepSeek-V4 Flash / 昇腾 950DT 8 卡 × 2 台 / P8D8 / 20k 输入 / 385 输出 / 前缀缓存 99.45%</b>。
+    每一步都给出<b>手算 → 引擎 → 实测</b>三个数，差在哪就说明该查哪。
+  </p>
+  <div id="walk"><p class="cap">计算中…</p></div>
+</div>
+
+<!-- ========================= 边界 ========================= -->
+<h2>14 · 三个已知边界</h2>
+<div class="grid3">
+  <div class="nb">
+    <h4>① TTFT 不含排队</h4>
+    <p>只算单请求计算时长，不含 closed-loop 等待。实测常大 20~30 倍，且往往才是真瓶颈。</p>
+  </div>
+  <div class="nb">
+    <h4>② Decode 的 KV 各自独立</h4>
+    <p>按每请求全量 KV 计费。真实引擎有 block 级前缀共享，高并发下会高估 TPOT。</p>
+  </div>
+  <div class="nb">
+    <h4>③ 投机接受率是假设</h4>
+    <p>短输出（几百 token）上实测有效倍率明显低于模型假设，会高估投机收益。</p>
+  </div>
+</div>
+
+<p class="cap" style="margin-top:18px">
+  源码：<code class="kbd">js/engine.js</code>（buildOps / tileEff / 单算子计时 / estimate / capacityUsage）·
+  <code class="kbd">js/comm.js</code>（分层通信）· <code class="kbd">js/timing-source.js</code>（口径溯源）·
+  <code class="kbd">bench/calibration.md</code>（形状效率标定）
+</p>
+
+</div>
+
+<div style="max-width:1240px;margin:44px auto 10px;padding:16px 20px 0;border-top:1px solid #e5e7eb;font-size:13px;color:#6b7280"><a href="../index.html" style="color:inherit;text-decoration:none">华杉的技术博客</a> &middot; <a href="https://beian.miit.gov.cn/" target="_blank" rel="nofollow" style="color:inherit;text-decoration:none">苏ICP备2026063680号-1</a></div>
+<script defer src="../qrcode.min.js"></script>
+<script defer src="../share.js?v=2"></script>
+<script src="js/data.js"></script>
+<script src="js/engine.js"></script>
+<script>
+(function () {
+  "use strict";
+  var D = window.IE_DATA, E = window.IEEngine;
+  var NS = "http://www.w3.org/2000/svg";
+  var W = 480, H = 250, L = 54, R = 12, T = 18, B = 46;
+
+  function sv(tag, attrs, parent) {
+    var n = document.createElementNS(NS, tag);
+    for (var k in attrs) if (Object.prototype.hasOwnProperty.call(attrs, k)) n.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(n);
+    return n;
+  }
+  function txt(parent, x, y, s, cls, extra) {
+    var t = sv("text", Object.assign({ x: x, y: y, "class": cls || "t s" }, extra || {}), parent);
+    t.textContent = s;
+    return t;
+  }
+  function frame(svg) {
+    sv("line", { x1: L, y1: H - B, x2: W - R, y2: H - B, "class": "ax" }, svg);
+    sv("line", { x1: L, y1: T, x2: L, y2: H - B, "class": "ax" }, svg);
+  }
+
+  /* ---------------- 形状效率曲线 ---------------- */
+  function drawTile() {
+    var svg = document.getElementById("curveTile");
+    if (!svg || !E || !E.tileEff) return;
+    frame(svg);
+    [0, 0.25, 0.5, 0.75, 1].forEach(function (v) {
+      var y = (H - B) - (H - B - T) * v;
+      sv("line", { x1: L, y1: y, x2: W - R, y2: y, "class": "gl" }, svg);
+      txt(svg, L - 7, y + 3.5, Math.round(v * 100) + "%", "t s", { "text-anchor": "end" });
+    });
+    var vs = { tileM: 128, tileN: 128 }, ks = [128, 512, 2048];
+    var colors = ["#93c5fd", "#3b82f6", "#1d4ed8"];
+    var xs = [], i;
+    for (i = 0; i <= 60; i++) xs.push(Math.pow(2, i / 60 * 11));
+    ks.forEach(function (k, idx) {
+      var pts = xs.map(function (m) {
+        var e = Math.max(0, Math.min(1, E.tileEff(m, 4096, k, 32, vs, true, 1)));
+        return (L + (W - L - R) * (Math.log2(m) / 11)).toFixed(1) + ","
+          + ((H - B) - (H - B - T) * e).toFixed(1);
+      }).join(" ");
+      sv("polyline", { points: pts, fill: "none", stroke: colors[idx], "stroke-width": 2.6 }, svg);
+    });
+    /* 图例改成右上角独立三行：曲线末端标注在 M 大时会互相压住 */
+    ks.forEach(function (k, idx) {
+      txt(svg, W - R - 4, T + 2 + idx * 19, "K=" + k, "t s",
+        { "text-anchor": "end", fill: colors[idx] });
+    });
+    [1, 16, 256, 2048].forEach(function (m) {
+      txt(svg, L + (W - L - R) * (Math.log2(m) / 11), H - B + 22, "M=" + m, "t s", { "text-anchor": m === 1 ? "start" : m === 2048 ? "end" : "middle" });
+    });
+    txt(svg, L, T - 6, "有效效率", "t s");
+  }
+
+  /* ---------------- 窄维曲线 ---------------- */
+  function drawNarrow() {
+    var svg = document.getElementById("curveNarrow");
+    if (!svg) return;
+    var lo = 0.7, hi = 1.0;
+    var yOf = function (v) { return (H - B) - (H - B - T) * ((v - lo) / (hi - lo)); };
+    var xOf = function (d) { return L + (W - L - R) * ((d - 64) / (1024 - 64)); };
+    frame(svg);
+    [0.7, 0.8, 0.9, 1.0].forEach(function (v) {
+      sv("line", { x1: L, y1: yOf(v), x2: W - R, y2: yOf(v), "class": "gl" }, svg);
+      txt(svg, L - 7, yOf(v) + 3.5, Math.round(v * 100) + "%", "t s", { "text-anchor": "end" });
+    });
+    var f = function (d) { return 0.97 - 0.5565 * Math.exp(-Math.max(1, d) / 102.7); };
+    var pts = [];
+    for (var d = 64; d <= 1024; d += 8) pts.push(xOf(d).toFixed(1) + "," + yOf(f(d)).toFixed(1));
+    sv("polyline", { points: pts.join(" "), fill: "none", stroke: "#1d4ed8", "stroke-width": 2.6 }, svg);
+    [[128, 0.810], [192, 0.889], [256, 0.924], [512, 0.965]].forEach(function (p) {
+      sv("circle", { cx: xOf(p[0]), cy: yOf(p[1]), r: 4, fill: "#1d4ed8", stroke: "#fff", "stroke-width": 1.5 }, svg);
+      txt(svg, xOf(p[0]), yOf(p[1]) - 9, Math.round(p[1] * 100) + "%", "t s", { "text-anchor": "middle" });
+    });
+    [128, 256, 512, 1024].forEach(function (d) {
+      txt(svg, xOf(d), H - B + 18, d, "t s", { "text-anchor": d === 128 ? "start" : d === 1024 ? "end" : "middle" });
+    });
+    txt(svg, L, T - 6, "实测效率", "t s");
+    txt(svg, W - R, T - 4, "收缩维 K / N", "t s", { "text-anchor": "end" });
+  }
+
+  /* ---------------- TP 对形状效率的影响 ---------------- */
+  function drawTpEff() {
+    var svg = document.getElementById("tpEff");
+    if (!svg || !E || !E.tileEff) return;
+    frame(svg);
+    var heads = 64, hd = 512, m = 128, k = 4096;
+    var tps = [1, 2, 4, 8], vs = { tileM: 128, tileN: 128 };
+    var bw = (W - L - R) / tps.length;
+    [0, 0.25, 0.5, 0.75, 1].forEach(function (v) {
+      var y = (H - B) - (H - B - T) * v;
+      sv("line", { x1: L, y1: y, x2: W - R, y2: y, "class": "gl" }, svg);
+      txt(svg, L - 7, y + 3.5, Math.round(v * 100) + "%", "t s", { "text-anchor": "end" });
+    });
+    tps.forEach(function (tp, i) {
+      var n = heads * hd / tp;
+      var e = Math.max(0, Math.min(1, E.tileEff(m, n, k, 32, vs, true, 1)));
+      var x = L + bw * i + bw * 0.22, w = bw * 0.56;
+      var h = (H - B - T) * e;
+      sv("rect", { x: x, y: (H - B) - h, width: w, height: h, rx: 3, fill: "#2563eb", opacity: 0.85 }, svg);
+      txt(svg, x + w / 2, (H - B) - h - 6, Math.round(e * 100) + "%", "t b", { "text-anchor": "middle" });
+      txt(svg, x + w / 2, H - B + 18, "TP" + tp, "t s", { "text-anchor": "middle" });
+      txt(svg, x + w / 2, H - B + 38, "N=" + (n / 1000) + "k", "t s", { "text-anchor": "middle" });
+    });
+    
+  }
+
+  /* ---------------- 算例 + 账本 ---------------- */
+  var LIVE = null;
+  function computeLive() {
+    if (LIVE) return LIVE;
+    var preset = D.MODEL_PRESETS.filter(function (x) { return x.id === "deepseek-v4-flash"; })[0];
+    var model = E.normalizeModel(preset.config, preset.label);
+    model.defaultPrec = preset.defaultPrec;
+    var chip = D.DEFAULT_CHIPS.filter(function (c) { return c.id === "ascend-950dt-487-96"; })[0];
+    var prec = Object.assign({ q: "bf16", linear: "bf16" }, preset.defaultPrec || {});
+    var opt = {
+      mode: "prefill", sloTtft: 2000, sloTpot: 50, specK: 0, specAlpha: 0.8,
+      specTreeWidth: 1, draftRatio: 0.02, collectiveAlgo: "ring", railOptimized: false,
+      hostDdrBw: 200, engramOverlap: 0.5, epBalance: false, epPar: 1.1,
+      tokenizerOn: true, tokenizerBw: 120, continuousBatching: true,
+      maxNumBatchedTokens: 8192, prefillChunkSize: 8192, schedOverlap: 0.8,
+      offloadFrac: 0, kvConnectorBw: 50, kvConnectorFixedUs: 100,
+      expertCapacityFactor: 1, arrivalQps: 0, graphPoolGB: 1, commBufferGB: 0.5,
+      workspaceGB: 0.5, fragmentationPct: 3, totalCards: 16, commPrecisionScale: 1,
+      intraNodeMerge: true, groupDedup: true, fuseOps: true, overlapComm: true,
+      megaMoe: false, graphMode: true, timelineMode: "serial",
+      rooflineMode: "calibrated", prefixHit: 0
+    };
+    var wl = {
+      promptLen: 20427, outputLen: 385, maxSeqLen: 20812, imageCount: 0, imageSize: 2048,
+      batchPerDp: 1, batch: 8, prefixHit: 0, blockSize: 128
+    };
+    var par = { tp: 1, pp: 1, dp: 8, pcp: 1, dcp: 1 };
+    LIVE = {
+      r: E.estimate(model, chip, prec, par, wl, opt),
+      rDecode: E.estimate(model, chip, prec, par,
+        Object.assign({}, wl, { batchPerDp: 13, batch: 104 }),
+        Object.assign({}, opt, { mode: "decode" }))
+    };
+    return LIVE;
+  }
+
+  function drawWorked() {
+    var root = document.getElementById("worked");
+    if (!root) return;
+    try {
+      var r = computeLive().rDecode;
+      /* 必须用阶段对象里的 r.decode.ops —— 顶层的 r.ops 是另一套聚合口径，
+       * 直接拿来求和会和 decodeTime 差三个数量级。 */
+      var stage = r.decode || {};
+      var ops = (stage.ops || []).slice().sort(function (a, b) { return b.time - a.time; }).slice(0, 9);
+      var total = (stage.ops || []).reduce(function (s, o) { return s + o.time; }, 0);
+      var rows = ops.map(function (o) {
+        var t = o.time > 0 ? o.time : 1e-12;
+        var c = Math.max(0, o.tCompute || 0) / t, m = Math.max(0, o.tMem || 0) / t, f = Math.max(0, o.tFixed || 0) / t;
+        var s = c + m + f; if (s > 0) { c = c / s * 100; m = m / s * 100; f = f / s * 100; }
+        return '<tr><td>' + o.name + '</td>'
+          + '<td class="n">' + Math.round(o.flops / 1e9).toLocaleString() + '</td>'
+          + '<td class="n">' + (o.bytes / 1e6).toFixed(1) + '</td>'
+          + '<td class="n">' + (t * 1e6).toFixed(0) + '</td>'
+          + '<td><div class="bars"><i class="c" style="width:' + c.toFixed(1) + '%"></i>'
+          + '<i class="m" style="width:' + m.toFixed(1) + '%"></i>'
+          + '<i class="f" style="width:' + f.toFixed(1) + '%"></i></div></td></tr>';
+      }).join("");
+      root.innerHTML = '<table class="mini"><thead><tr><th>算子</th><th class="n">GF</th>'
+        + '<th class="n">MB</th><th class="n">us</th><th>计算 / 访存 / 开销</th></tr></thead>'
+        + '<tbody>' + rows + '</tbody></table>'
+        + '<p class="cap">一次 decode 步（batch 104 · DP8）：单步 '
+        + (r.decodeTime * 1000).toFixed(1) + ' ms · TPOT '
+        + (r.tpot * 1000).toFixed(1) + ' ms · 每卡 '
+        + Math.round(r.pure ? r.pure.dUser : 0).toLocaleString() + ' tok/s</p>';
+    } catch (e) {
+      root.innerHTML = '<p class="cap err">算例失败：' + (e && e.message) + '</p>';
+    }
+  }
+
+  function drawLedger() {
+    var root = document.getElementById("ledger");
+    if (!root) return;
+    try {
+      var r = computeLive().rDecode, cap = r.capacity || {};
+      var segs = [
+        ["权重", cap.weightGB || 0, "#2563eb"],
+        ["KV", cap.kvGB || 0, "#0f9d58"],
+        ["激活", cap.activationGB || 0, "#7c3aed"],
+        ["图池/通信/工作区", (cap.graphPoolGB || 0) + (cap.commBufferGB || 0) + (cap.workspaceGB || 0), "#0891b2"],
+        ["碎片", cap.fragmentationGB || 0, "#d9a441"]
+      ];
+      var used = cap.usedGB || segs.reduce(function (s, x) { return s + x[1]; }, 0);
+      var limit = cap.capacityGB || 96;
+      var rows = segs.map(function (s) {
+        var pct = Math.max(0, s[1] / limit * 100);
+        return '<tr><td>' + s[0] + '</td>'
+          + '<td class="n">' + s[1].toFixed(1) + ' GB</td>'
+          + '<td style="width:52%"><div class="bars" style="background:#f1f5fb">'
+          + '<i style="width:' + pct.toFixed(1) + '%;background:' + s[2] + '"></i></div></td></tr>';
+      }).join("");
+      root.innerHTML = '<table class="mini"><tbody>' + rows
+        + '<tr><td><b>合计</b></td><td class="n"><b>' + used.toFixed(1) + ' GB</b></td>'
+        + '<td class="n">' + (used / limit * 100).toFixed(0) + '% / ' + limit + ' GB</td></tr>'
+        + '<tr><td>KV 每 token</td><td class="n">' + (cap.kvPerTokenKB || 0).toFixed(1) + ' KB</td>'
+        + '<td class="n">batch 上限 ' + (cap.maxBatchByKv || 0) + '</td></tr>'
+        + '</tbody></table>'
+        + '<p class="cap">权重按 EP 摊到每卡；KV 随 <b>batch × 上下文</b>线性涨，是长上下文最先撞墙的一项。</p>';
+    } catch (e) {
+      root.innerHTML = '<p class="cap err">账本失败：' + (e && e.message) + '</p>';
+    }
+  }
+
+  /* ---------------- 速算器 ---------------- */
+  function buildCalc() {
+    var ms = document.getElementById("cmodel"), cs = document.getElementById("cchip");
+    if (!ms || !cs || !D) return;
+    D.MODEL_PRESETS.forEach(function (m) {
+      var o = document.createElement("option");
+      o.value = m.id; o.textContent = m.label;
+      if (m.id === "deepseek-v4-flash") o.selected = true;
+      ms.appendChild(o);
+    });
+    D.DEFAULT_CHIPS.forEach(function (c) {
+      var o = document.createElement("option");
+      o.value = c.id; o.textContent = c.name;
+      if (c.id === "ascend-950dt-487-96") o.selected = true;
+      cs.appendChild(o);
+    });
+    document.getElementById("cbtn").addEventListener("click", runCalc);
+    runCalc();
+  }
+
+  function numOf(id, def) {
+    var v = Number(document.getElementById(id).value);
+    return Number.isFinite(v) && v > 0 ? v : def;
+  }
+
+  function runCalc() {
+    var out = document.getElementById("cresult");
+    if (!out) return;
+    try {
+      var mid = document.getElementById("cmodel").value;
+      var cid = document.getElementById("cchip").value;
+      var pC = Math.round(numOf("cp", 8)), dC = Math.round(numOf("cd", 8));
+      var prompt = Math.round(numOf("cprompt", 20000));
+      var outp = Math.round(numOf("cout", 385));
+      var cache = Math.min(1, Math.max(0, Number(document.getElementById("ccache").value) || 0));
+      var preset = D.MODEL_PRESETS.filter(function (m) { return m.id === mid; })[0];
+      var chip = D.DEFAULT_CHIPS.filter(function (c) { return c.id === cid; })[0];
+      if (!preset || !chip) { out.innerHTML = '<p class="cap err">请选择模型与芯片</p>'; return; }
+      var model = E.normalizeModel(preset.config, preset.label);
+      if (preset.defaultPrec) model.defaultPrec = preset.defaultPrec;
+      var prec = Object.assign({ q: "bf16", linear: "bf16" }, preset.defaultPrec || {});
+      var wl = {
+        promptLen: prompt, outputLen: outp, maxSeqLen: prompt + outp,
+        imageCount: 0, imageSize: 2048, batchPerDp: 1, batch: 1,
+        prefixHit: cache, blockSize: 128
+      };
+      var opt = {
+        mode: "pd", sloTtft: 2000, sloTpot: 50, specK: 0, specAlpha: 0.8,
+        specTreeWidth: 1, draftRatio: 0.02, collectiveAlgo: "ring", railOptimized: false,
+        hostDdrBw: 200, engramOverlap: 0.5, epBalance: false, epPar: 1.1,
+        tokenizerOn: true, tokenizerBw: 120, continuousBatching: true,
+        maxNumBatchedTokens: 8192, prefillChunkSize: 8192, schedOverlap: 0.8,
+        offloadFrac: 0, kvConnectorBw: 50, kvConnectorFixedUs: 100,
+        expertCapacityFactor: 1, arrivalQps: 0, graphPoolGB: 1, commBufferGB: 0.5,
+        workspaceGB: 0.5, fragmentationPct: 3, totalCards: pC + dC,
+        commPrecisionScale: 1, intraNodeMerge: true, groupDedup: true,
+        fuseOps: true, overlapComm: true, megaMoe: false, graphMode: true,
+        timelineMode: "serial", rooflineMode: "calibrated", prefixHit: cache, par: {}
+      };
+      var rows = E.sweepPdRatio(model, chip, chip, prec, wl, opt, [{ p: pC, d: dC }]);
+      var r = rows && rows[0];
+      if (!r || !r.feasible) { out.innerHTML = '<p class="cap err">该配置在给定卡数下不可行（放不下或超 SLO）</p>'; return; }
+      var pt = r.pOpt, dt = r.dOpt;
+      var parTxt = function (o) {
+        return o ? "TP" + o.tp + " · PP" + o.pp + " · DP" + o.dp : "—";
+      };
+      out.innerHTML = ''
+        + '<div class="kpi4">'
+        + '  <div><span>系统吞吐</span><b>' + Math.round(r.throughput).toLocaleString() + '</b><i> tok/s</i></div>'
+        + '  <div><span>系统 QPS</span><b>' + r.qps.toFixed(2) + '</b><i> req/s</i></div>'
+        + '  <div><span>端到端 TTFT</span><b>' + Math.round(r.pdTtft * 1000) + '</b><i> ms</i></div>'
+        + '  <div><span>TPOT</span><b>' + (dt ? (dt.tpot * 1000).toFixed(1) : "—") + '</b><i> ms</i></div>'
+        + '</div>'
+        + '<table class="mini" style="margin-top:12px"><thead><tr>'
+        + '<th>侧</th><th>并行 × 实例</th><th class="n">单实例卡数</th><th class="n">QPS</th><th class="n">关键时延</th></tr></thead><tbody>'
+        + '<tr><td>Prefill（' + pC + ' 卡）</td><td>' + parTxt(pt) + ' × ' + (pt ? pt.instances : 0)
+        + '</td><td class="n">' + (pt ? pt.instCards : "—") + '</td><td class="n">'
+        + (pt ? pt.qps.toFixed(2) : "—") + '</td><td class="n">'
+        + (pt ? Math.round(pt.ttft * 1000) + ' ms' : "—") + '</td></tr>'
+        + '<tr><td>Decode（' + dC + ' 卡）</td><td>' + parTxt(dt) + ' × ' + (dt ? dt.instances : 0)
+        + '</td><td class="n">' + (dt ? dt.instCards : "—") + '</td><td class="n">'
+        + (dt ? dt.qps.toFixed(2) : "—") + '</td><td class="n">'
+        + (dt ? (dt.tpot * 1000).toFixed(1) + ' ms' : "—") + '</td></tr>'
+        + '</tbody></table>'
+        + '<p class="cap">瓶颈：<b>' + r.bottleneck + '</b>　·　单卡吞吐 '
+        + Math.round(r.perCard).toLocaleString() + ' tok/s　·　'
+        + (r.ttftOk ? "TTFT 满足 SLO" : "TTFT 超 SLO")
+        + '　·　有效 prefill ' + Math.round(prompt * (1 - cache)).toLocaleString() + ' tok</p>';
+    } catch (e) {
+      out.innerHTML = '<p class="cap err">计算失败：' + (e && e.message) + '</p>';
+    }
+  }
+
+  /* ---------------- 芯片速查表 ---------------- */
+  function buildChipTable() {
+    var root = document.getElementById("chiptable");
+    if (!root || !D) return;
+    var want = ["ascend-950dt-487-96", "ascend-950pr-487-96", "ascend-910c", "nvidia-h200", "nvidia-b200"];
+    var rows = D.DEFAULT_CHIPS.filter(function (c) {
+      return want.indexOf(c.id) >= 0;
+    }).map(function (c) {
+      return '<tr><td>' + c.name + '</td>'
+        + '<td class="n">' + (c.bf16 || "—") + '</td>'
+        + '<td class="n">' + (c.fp8 || "—") + '</td>'
+        + '<td class="n">' + (c.bw || "—") + '</td>'
+        + '<td class="n">' + (c.capacity || "—") + '</td></tr>';
+    }).join("");
+    root.innerHTML = '<table class="mini"><thead><tr><th>芯片</th>'
+      + '<th class="n">BF16 T</th><th class="n">FP8 T</th><th class="n">GB/s</th><th class="n">显存 GB</th>'
+      + '</tr></thead><tbody>' + (rows || '<tr><td colspan="5">未匹配到内置芯片</td></tr>') + '</tbody></table>'
+      + '<p class="cap">算不透时用 <b>B200/H200/950DT</b> 三个锚点做比例外推：算力、带宽、容量各自线性放大。</p>';
+  }
+
+  /* ---------------- 完整走一遍 ---------------- */
+  function drawWalk() {
+    var root = document.getElementById("walk");
+    if (!root || !D || !E) return;
+    try {
+      var preset = D.MODEL_PRESETS.filter(function (x) { return x.id === "deepseek-v4-flash"; })[0];
+      var model = E.normalizeModel(preset.config, preset.label);
+      model.defaultPrec = preset.defaultPrec;
+      var chip = D.DEFAULT_CHIPS.filter(function (c) { return c.id === "ascend-950dt-487-96"; })[0];
+      var prec = Object.assign({ q: "bf16", linear: "bf16" }, preset.defaultPrec || {});
+      var opt = {
+        mode: "pd", sloTtft: 2000, sloTpot: 50, specK: 0, specAlpha: 0.8,
+        specTreeWidth: 1, draftRatio: 0.02, collectiveAlgo: "ring", railOptimized: false,
+        hostDdrBw: 200, engramOverlap: 0.5, epBalance: false, epPar: 1.1,
+        tokenizerOn: true, tokenizerBw: 120, continuousBatching: true,
+        maxNumBatchedTokens: 8192, prefillChunkSize: 8192, schedOverlap: 0.8,
+        offloadFrac: 0, kvConnectorBw: 50, kvConnectorFixedUs: 100,
+        expertCapacityFactor: 1, arrivalQps: 0, graphPoolGB: 1, commBufferGB: 0.5,
+        workspaceGB: 0.5, fragmentationPct: 3, totalCards: 16, commPrecisionScale: 1,
+        intraNodeMerge: true, groupDedup: true, fuseOps: true, overlapComm: true,
+        megaMoe: false, graphMode: true, timelineMode: "serial",
+        rooflineMode: "calibrated", prefixHit: 0.9945, par: {}
+      };
+      var P = 20427, OUT = 385, CACHE = 0.9945, B = 112;
+      var parP = { tp: 2, pp: 1, dp: 1, pcp: 1, dcp: 1 };
+      var parD = { tp: 1, pp: 1, dp: 8, pcp: 1, dcp: 1 };
+      var mk = function (batchPerDp, batch) {
+        return { promptLen: P, outputLen: OUT, maxSeqLen: P + OUT, imageCount: 0,
+          imageSize: 2048, batchPerDp: batchPerDp, batch: batch, prefixHit: CACHE, blockSize: 128 };
+      };
+      var rP = E.estimate(model, chip, prec, parP, mk(1, 1), opt);
+      var rD = E.estimate(model, chip, prec, parD, mk(14, B), Object.assign({}, opt, { mode: "decode" }));
+      var cap = rD.capacity || {};
+
+      /* ---- 手算量（只用公开常数，不引引擎中间量） ---- */
+      var actB = model.paramsActive / 1e9;                 // 13 B
+      var totB = model.paramsTotal / 1e9;                  // 284 B
+      var flopsTok = 2 * model.paramsActive;               // 26 GFLOP
+      var wGB = model.paramsTotal * 0.5 / 1e9;             // MXFP4 → 0.5 B/参数
+      var effTok = Math.round(P * (1 - CACHE));            // 112
+      var prefillFlops = flopsTok * effTok;                // 2.9 TFLOP
+      var peakMxfp8 = chip.fp8 || 865;
+      var mfu = 0.25, mbu = 0.6;
+      var perCardT = peakMxfp8 * mfu;                      // TFLOP/s/卡
+      var preMs = prefillFlops / (perCardT * 1e12 * parP.tp) * 1000;
+      var wPerCardGB = cap.weightGB || 0;                  // 引擎：每卡权重（含注意力/embedding 复制）
+      var bwEff = (chip.bw || 4000) * mbu;
+      var decWms = wPerCardGB / bwEff * 1000;
+      var kvTokReqKB = cap.kvPerTokenReqKB || 0;
+      /* 稀疏注意力只读被选中的 top-k 条目，不能按全上下文算。
+       * 这里直接取引擎里 attention / indexer 算子实际读的字节。 */
+      var attnBytesB = (rD.decode.ops || []).filter(function (o) {
+        return /attention|indexer/i.test(o.name);
+      }).reduce(function (a, o) { return a + (o.bytes || 0); }, 0);
+      var kvReadGB = attnBytesB / 1e9;
+      var decKvms = kvReadGB / bwEff * 1000;
+      var fullCtxGB = B * (P + OUT) * kvTokReqKB / 1024 / 1024 / parD.dp;
+      var decMs = decWms + decKvms;
+
+      var f1 = function (v, d) { return Number.isFinite(v) ? v.toFixed(d == null ? 1 : d) : "—"; };
+      var n0 = function (v) { return Number.isFinite(v) ? Math.round(v).toLocaleString("en-US") : "—"; };
+
+      var row = function (item, hand, eng, real, note) {
+        return '<tr><td>' + item + '</td><td class="n">' + hand + '</td><td class="n">' + eng
+          + '</td><td class="n">' + real + '</td><td>' + note + '</td></tr>';
+      };
+      var tbl = function (head, body) {
+        return '<table class="mini"><thead><tr><th style="width:26%">量</th>'
+          + '<th class="n" style="width:16%">手算</th><th class="n" style="width:16%">引擎</th>'
+          + '<th class="n" style="width:16%">实测</th><th>说明</th></tr></thead><tbody>'
+          + body + '</tbody></table>';
+      };
+
+      var html = '';
+
+      /* STEP 1 */
+      html += '<h3 class="walk-h">第 1 步 · 摊开输入</h3>';
+      html += '<table class="mini"><tbody>'
+        + '<tr><td style="width:22%"><b>模型</b></td><td>43 层（1 稠密 + 42 MoE）· hidden 4096 · 64 头 · head_dim 512 · <b>单 KV 头（MLA）</b> · 256 路由专家 top-6 · 总参 ' + totB + ' B / 激活 ' + actB + ' B</td></tr>'
+        + '<tr><td><b>精度</b></td><td>权重 MXFP4（0.5 B/参数）· 激活 MXFP8 · KV MXFP8 · KV 压缩比 ' + model.kvCompressRatio + '</td></tr>'
+        + '<tr><td><b>硬件</b></td><td>' + chip.name + '：BF16 ' + chip.bf16 + ' T · MXFP8 ' + chip.fp8 + ' T · HBM ' + chip.bw + ' GB/s · ' + chip.capacity + ' GB</td></tr>'
+        + '<tr><td><b>部署</b></td><td>P 8 卡 + D 8 卡，单机 8 卡 → 两侧各占一台，集合通信不出机</td></tr>'
+        + '<tr><td><b>负载</b></td><td>' + n0(P) + ' 输入 / ' + OUT + ' 输出 · 并发 ' + B + ' · 前缀命中 ' + (CACHE * 100).toFixed(2) + '% · SLO TTFT 2 s / TPOT 50 ms</td></tr>'
+        + '</tbody></table>';
+
+      /* STEP 2 */
+      html += '<h3 class="walk-h">第 2 步 · 算三个派生量（只用公开常数）</h3>';
+      html += tbl('', 
+        row('每 token FLOPs', n0(flopsTok / 1e9) + ' G', '—', '—', '2 × 激活参数 = 2 × ' + actB + ' B')
+        + row('权重总量', n0(wGB) + ' GB', '—', '—', totB + ' B × 0.5 B/参数（MXFP4）')
+        + row('每卡权重', n0(wGB / 8) + ' GB（÷EP8）', f1(wPerCardGB) + ' GB', '—', '引擎含注意力/embedding 的复制份，略高于纯专家均分')
+        + row('KV / token（单请求）', f1(43 * (512 + 64) / 2 / 1024, 1) + ' KB', f1(kvTokReqKB, 1) + ' KB', '—', '43 层 ×(kv_lora 512 + rope 64)× 1 B ÷ 压缩比 2')
+        + row('KV / token（每卡）', f1(kvTokReqKB / parD.dp, 2) + ' KB', f1(cap.kvPerTokenKB, 2) + ' KB', '—', 'DP8 把并发请求摊到 8 个副本，每卡只留 1/8')
+      );
+      html += '<p class="cap">注意 KV 这两个数是同一个物理量的两种口径：<b>交接一个请求要搬 ' + f1(kvTokReqKB, 1)
+        + ' KB/token，但每张卡只常驻 ' + f1(cap.kvPerTokenKB, 2) + ' KB/token</b>。混用会把容量算错 8 倍。</p>';
+
+      /* STEP 3 */
+      html += '<h3 class="walk-h">第 3 步 · Prefill：一次请求要多久</h3>';
+      html += tbl('',
+        row('有效 token', n0(effTok), '—', '—', '20,427 ×(1 − 99.45%)，缓存命中的部分不算')
+        + row('Prefill FLOPs', f1(prefillFlops / 1e12, 2) + ' TFLOP', '—', '—', n0(flopsTok / 1e9) + ' G × ' + effTok)
+        + row('单卡有效算力', n0(perCardT) + ' TFLOP/s', '—', '—', chip.fp8 + ' T × MFU 25%')
+        + row('<b>单请求 prefill</b>', '<b>' + f1(preMs, 1) + ' ms</b>', '<b>' + n0(rP.prefillPerReq * 1000) + ' ms</b>',
+              '<b>≈ ' + n0(400) + ' ms</b>', 'TP2 → 除以 2 卡；实测取 Min TTFT')
+      );
+      html += '<p class="cap"><b>三档差了 60 倍，每一档都能解释：</b>'
+        + '手算只算 GEMM，漏了注意力的 <b>L² 项</b>、lightning indexer、MoE dispatch、以及每个 kernel 的固定开销；'
+        + '引擎补上了这些（' + n0(rP.prefillPerReq * 1000) + ' ms）；'
+        + '实测再叠加 <b>KV 加载、调度排队、首步 decode</b>（≈400 ms）。</p>';
+
+      /* STEP 4 */
+      html += '<h3 class="walk-h">第 4 步 · Decode：一步要多久（这步最关键）</h3>';
+      html += tbl('',
+        row('权重读 / 卡', f1(wPerCardGB) + ' GB', '—', '—', 'MoE 在大 batch 下几乎所有专家都被命中，读的是全量')
+        + row('权重读耗时', f1(decWms, 1) + ' ms', '—', '—', f1(wPerCardGB) + ' GB ÷ (' + chip.bw + ' × MBU ' + mbu + ')')
+        + row('KV 读 / 卡', f1(kvReadGB, 2) + ' GB', '—', '—',
+              '稀疏 top-2048：只读被选中的条目，若按全上下文会是 ' + f1(fullCtxGB, 1) + ' GB')
+        + row('KV 读耗时', f1(decKvms, 2) + ' ms', '—', '—', '占单步 ' + f1(decKvms / decMs * 100, 1) + '%，<b>不是瓶颈</b>')
+        + row('<b>单步合计</b>', '<b>' + f1(decMs, 1) + ' ms</b>', '<b>' + f1(rD.decodeTime * 1000, 1) + ' ms</b>',
+              '<b>' + f1(9.5, 1) + ' ms</b>', '实测 TPOT（不投机时 = 单步）')
+      );
+      html += '<p class="cap"><b>手算 ' + f1(decMs, 1) + ' ms，实测 9.5 ms —— 几乎重合。</b>'
+        + '说明实机 Decode 就贴在权重读的带宽墙上，误差来源只是 MBU 取 60% 还是 63%。'
+        + '引擎给 ' + f1(rD.decodeTime * 1000, 1) + ' ms，多出的部分是它把 compute、AllToAll、dequant 也算了进去。</p>';
+
+      /* STEP 5 */
+      html += '<h3 class="walk-h">第 5 步 · 装配成端到端</h3>';
+      html += tbl('',
+        row('TTFT', f1((preMs + decMs) / 1, 1) + ' ms', f1(rD.ttft * 1000, 0) + ' ms', '368~432 ms（Min）', 'prefill + KV 交接 + 首步 decode')
+        + row('TPOT', f1(decMs, 1) + ' ms', f1(rD.tpot * 1000, 1) + ' ms', '7.4~9.5 ms', '单步 ÷ 每步 token（不投机 = 1）')
+        + row('P 侧 QPS', '—', f1(rP.pure ? rP.pure.pReqRate : NaN, 1), f1(24.2, 1), '实例数 ÷ 单请求 prefill 时延')
+        + row('D 侧 QPS', '—', f1(rD.pure ? rD.pure.dReqRate : NaN, 1), f1(30.7, 1), '实例数 ÷ TPOT ÷ 输出 token')
+        + row('系统 QPS', '—', f1(Math.min(rP.pure.pReqRate, rD.pure.dReqRate), 1) + '（取 min）', '<b>≈ 24</b>',
+              '引擎判 Decode 受限，实测判 Prefill 受限 —— 这就是要查的那条差异')
+        + row('系统吞吐', '—', n0(Math.min(rP.pure.pReqRate, rD.pure.dReqRate) * OUT) + ' tok/s',
+              n0(24 * OUT) + ' tok/s', 'QPS × ' + OUT)
+      );
+
+      /* STEP 6 */
+      html += '<h3 class="walk-h">第 6 步 · 容量核对</h3>';
+      var usedGB = cap.usedGB || 0, capGB = cap.capacityGB || chip.capacity;
+      html += tbl('',
+        row('权重 / KV / 激活 / 固定', f1(wPerCardGB) + ' + ' + f1(cap.kvGB, 1) + ' + ' + f1(cap.activationGB, 1) + ' + ' + f1((cap.graphPoolGB || 0) + (cap.commBufferGB || 0) + (cap.workspaceGB || 0), 1) + ' GB',
+              f1(usedGB, 1) + ' GB', '—', '合计含 ' + f1(cap.fragmentationGB, 2) + ' GB 碎片')
+        + row('占比', f1(usedGB / capGB * 100, 0) + '%', '—', '—', '上限 ' + capGB + ' GB / 卡')
+        + row('batch 上限', '—', n0(cap.maxBatchByKv), 'C116 破线', 'KV 决定的并发天花板')
+      );
+
+      /* 收口 */
+      html += '<div class="walk-sum">'
+        + '<b>一句话：</b>这套配置下，手算和实测在 <b>Decode 单步（' + f1(decMs, 1) + ' vs 9.5 ms）</b>上几乎重合，'
+        + '说明 Decode 已贴死 HBM 带宽墙，只剩降精度或加 TP 两条路。'
+        + '而 Prefill 手算 ' + f1(preMs, 1) + ' ms、引擎 ' + n0(rP.prefillPerReq * 1000) + ' ms、实测约 400 ms，'
+        + '<b>每一档的差都能指到具体一笔账</b>：漏算的注意力 L² / indexer / dispatch → 引擎补上；'
+        + 'KV 加载与排队 → 实测才体现。<b>要动的地方在后者。</b>'
+        + '</div>';
+
+      root.innerHTML = html;
+    } catch (e) {
+      root.innerHTML = '<p class="cap err">走查失败：' + (e && e.message) + '</p>';
+    }
+  }
+
+  function boot() {
+    drawTile(); drawNarrow(); drawTpEff(); drawWorked(); drawLedger();
+    buildCalc(); buildChipTable(); drawWalk();
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+  else boot();
+})();
+</script>
+
+<style>
+.hs-fnav{position:fixed;right:24px;bottom:78px;display:flex;flex-direction:column;gap:10px;z-index:9998;font-family:inherit}
+.hs-fnav .hs-fnav-b{width:44px;height:44px;border-radius:50%;background:#fff;border:1px solid #e5e5e5;box-shadow:0 2px 12px rgba(0,0,0,.08);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;cursor:pointer;color:#666;font-size:10px;line-height:1;text-decoration:none;padding:0;transition:all .2s}
+.hs-fnav .hs-fnav-b:hover{border-color:#3b82f6;color:#3b82f6;box-shadow:0 4px 16px rgba(59,130,246,.2)}
+.hs-fnav .hs-fnav-b svg{width:15px;height:15px;fill:currentColor;pointer-events:none}
+@media(max-width:720px){.hs-fnav{gap:8px}.hs-fnav .hs-fnav-b{width:42px;height:42px}}
+@media print{.hs-fnav{display:none}}
+</style>
+<div class="hs-fnav" id="hs-fnav">
+<a class="hs-fnav-b" href="../index.html" title="返回首页" aria-label="返回首页"><svg viewBox="0 0 24 24"><path d="M12 3l9 8h-3v9h-4.5v-6h-3v6H6v-9H3z"/></svg>首页</a>
+<button class="hs-fnav-b" type="button" id="hs-fnav-top" title="回到顶部" aria-label="回到顶部"><svg viewBox="0 0 24 24"><path d="M12 4l8 8h-5v8h-6v-8H4z"/></svg>顶部</button>
+</div>
+<script>document.getElementById('hs-fnav-top').addEventListener('click',function(){window.scrollTo({top:0,behavior:'smooth'})});</script>
+
+</body>
+</html>
