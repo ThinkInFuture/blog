@@ -1,0 +1,683 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MegaMoe：CANN 相对 vllm-ascend 兜底的四个性能优势</title>
+<meta name="description" content="CANN mc2/mega_moe 相对 vllm-ascend dispatch_ffn_combine 兜底的静态阅读对比：共享专家一次算两路（≈0.6~0.8ms/步）、发送前去重省 27% 流量（当前未吃到）、大 batch 不截断（C100/C150）、A5 低精度配方可换（省 20~30% 算力），另附两条『能不能跑』的边界；全部行号级证据与数字口径附文末。">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="shortcut icon" href="/favicon.ico">
+<style>
+  :root{
+    --bg:#f7f8fa; --card:#fff; --ink:#1b1f24; --ink2:#5b6572; --line:#e3e7ee;
+    --blue:#1f6feb; --blue-bg:#eef4ff; --blue-ink:#0b3d91;
+    --orange:#b26b00; --orange-bg:#fff6e6;
+    --green:#1a7f4b; --green-bg:#eaf7ef; --green-ink:#0f5132;
+    --red:#b42318; --red-bg:#fdecea;
+    --mono: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, "Liberation Mono", Menlo, monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+       font:15px/1.74 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;}
+  code{font-family:var(--mono);font-size:.86em;background:#f1f3f6;border:1px solid var(--line);
+       border-radius:4px;padding:.08em .34em;white-space:nowrap}
+  h1,h2,h3{line-height:1.35;margin:0}
+  .layout{display:flex;align-items:flex-start}
+  .content{flex:1 1 auto;min-width:0;padding:34px 40px 90px;max-width:1080px;margin:0 auto}
+
+  .hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 28px;margin-bottom:20px;
+        box-shadow:0 1px 2px rgba(16,24,40,.04)}
+  .hero h1{font-size:24px;letter-spacing:.2px}
+  .hero .sub{color:var(--ink2);margin-top:8px;font-size:13.5px}
+  .meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+  .pill{font-size:12px;padding:3px 10px;border-radius:999px;background:#f1f3f6;border:1px solid var(--line);color:var(--ink2)}
+  .pill.orange{background:var(--orange-bg);border-color:#ffe0b2;color:#8a5200}
+  .pill.blue{background:var(--blue-bg);border-color:#cfe0ff;color:var(--blue-ink)}
+  .pill.green{background:var(--green-bg);border-color:#c9ebd6;color:var(--green-ink)}
+  .toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:18px;padding-top:16px;border-top:1px dashed var(--line)}
+  .btn{appearance:none;border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:9px;
+       padding:8px 14px;font-size:13.5px;cursor:pointer;transition:.15s}
+  .btn:hover{border-color:#c8d2e0;box-shadow:0 1px 3px rgba(16,24,40,.08)}
+  .btn.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+  .btn.on{background:#111827;border-color:#111827;color:#fff}
+  .btn.ghost{background:transparent}
+  .btn.danger{color:var(--red);border-color:#f3c7c2}
+
+  .glance{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px 20px;margin-bottom:22px;
+          box-shadow:0 1px 2px rgba(16,24,40,.04)}
+  .glance h2{font-size:14px;color:var(--ink2);letter-spacing:.4px;margin-bottom:12px}
+  .glance table{border:0}
+  .glance tbody tr{cursor:pointer;transition:background .12s}
+  .glance tbody tr:hover{background:#f6f9ff}
+  .g-gain{font-weight:700;font-size:15px;color:var(--blue-ink)}
+  .g-mag{font-family:var(--mono);font-size:12.6px;color:#0f5132;font-weight:600}
+
+  section.pt{background:var(--card);border:1px solid var(--line);border-radius:14px;margin:0 0 16px;
+             box-shadow:0 1px 2px rgba(16,24,40,.04);overflow:hidden}
+  .pt-head{display:flex;align-items:center;gap:12px;padding:18px 22px;cursor:pointer;user-select:none;transition:background .12s}
+  .pt-head:hover{background:#fafcff}
+  .pt-no{font-family:var(--mono);font-size:12px;color:#fff;background:#b26b00;border-radius:6px;padding:2px 8px;flex:none}
+  .pt-title{flex:1;min-width:0;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+  .mech{font-size:13.5px;color:var(--ink2)}
+  .arrow{color:#c2cbd8;font-family:var(--mono)}
+  .gain{font-size:19px;font-weight:800;letter-spacing:.2px;padding:0 3px;
+        color:#8a5200;background:linear-gradient(180deg,transparent 64%,#ffe4bd 64%)}
+  .mag{flex:none;font-family:var(--mono);font-size:12px;color:#0f5132;background:#eaf7ef;border:1px solid #c9ebd6;
+       border-radius:999px;padding:2px 10px;white-space:nowrap;font-weight:600}
+  .chev{flex:none;color:#98a2b3;font-size:13px;transition:transform .18s;margin-left:2px}
+  section.pt.collapsed .chev{transform:rotate(-90deg)}
+  section.pt.collapsed .pt-body{display:none}
+  .pt-body{padding:2px 22px 22px;border-top:1px solid var(--line)}
+  .pt-body > *:first-child{margin-top:18px}
+
+  .lead{color:var(--ink2);margin:0;font-size:14.5px}
+  h3.lbl{font-size:14px;color:var(--ink2);font-weight:600;margin:22px 0 10px;letter-spacing:.3px;display:flex;align-items:center;gap:8px}
+  h3.lbl::before{content:"";width:4px;height:14px;border-radius:2px;background:var(--blue);display:inline-block}
+  h3.lbl.c-how::before{background:var(--orange)}
+  h3.lbl.c-pre::before{background:var(--red)}
+
+  table{width:100%;border-collapse:separate;border-spacing:0;margin:4px 0 0;font-size:13.5px;
+        background:#fff;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  th,td{text-align:left;vertical-align:top;padding:9px 12px;border-bottom:1px solid var(--line)}
+  thead th{background:#fafbfc;color:var(--ink2);font-weight:600;font-size:12.5px;letter-spacing:.3px;border-top:1px solid var(--line)}
+  tbody tr:last-child td{border-bottom:1px solid var(--line)}
+  td:first-child{width:34%}
+  td.ev, th.ev{font-family:var(--mono);font-size:11.6px;color:#59636f;white-space:normal;word-break:break-all;width:34%}
+  .ev{font-family:var(--mono);font-size:11.8px;color:#59636f;word-break:break-word}
+
+  .box{border:1px solid var(--line);border-radius:10px;padding:13px 15px;margin-top:12px;font-size:14px}
+  .box.how{background:var(--blue-bg);border-color:#cfe0ff}
+  .box.pre{background:var(--red-bg);border-color:#f7ccc7}
+  .box.ok{background:var(--green-bg);border-color:#c9ebd6}
+  pre.calc{font-family:var(--mono);font-size:12.6px;line-height:1.66;background:#0f172a;color:#dbe4f3;
+           border-radius:10px;padding:14px 16px;overflow:auto;margin:12px 0 0}
+  pre.calc .c{color:#7c8aa5} pre.calc .h{color:#8ed0ff}
+
+  [data-rv]{position:relative}
+  body.rev [data-rv]{outline:1px dashed transparent;outline-offset:2px;border-radius:6px}
+  body.rev [data-rv]:hover{outline-color:#b9c8dd;background:rgba(31,111,235,.03)}
+  .rv-btn{display:none;flex:none;align-items:center;gap:4px;background:#111827;color:#fff;border:0;border-radius:999px;
+          padding:4px 11px;font-size:12px;cursor:pointer;white-space:nowrap}
+  body.rev .pt-head:hover .rv-btn{display:inline-flex}
+  [data-rv].has-rv{outline-color:#ffc46b;background:#fffdf5;border-radius:6px}
+  [data-rv].has-rv::after{content:"";position:absolute;left:-11px;top:8px;width:6px;height:6px;border-radius:50%;background:#f59e0b}
+  [data-rv].flash{animation:flash 1.1s ease}
+  @keyframes flash{0%{background:#fff3c4}100%{background:transparent}}
+
+  .rv-float{position:fixed;z-index:60;background:#111827;color:#fff;border:0;border-radius:999px;
+            padding:6px 14px;font-size:13px;cursor:pointer;box-shadow:0 6px 18px rgba(16,24,40,.3);display:none}
+  .sidebar{flex:0 0 380px;width:380px;position:sticky;top:0;height:100vh;background:#fff;border-left:1px solid var(--line);
+           display:flex;flex-direction:column;transition:margin-right .22s ease}
+  .sidebar.hidden{margin-right:-380px}
+  .sb-head{padding:16px 16px 12px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px}
+  .sb-head h2{font-size:15px;flex:1}
+  .sb-body{flex:1;overflow:auto;padding:14px 14px 20px}
+  .sb-foot{border-top:1px solid var(--line);padding:12px 14px;display:flex;flex-wrap:wrap;gap:8px;background:#fafbfc}
+  .empty{color:var(--ink2);font-size:13px;text-align:center;padding:26px 10px;line-height:1.9}
+  .cm{border:1px solid var(--line);border-radius:11px;padding:11px 12px;margin-bottom:11px;background:#fff}
+  .cm.open{border-left:3px solid #f59e0b}
+  .cm.resolved{border-left:3px solid #16a34a;opacity:.72}
+  .cm-top{display:flex;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap}
+  .cm-anchor{font-size:11.5px;color:var(--blue);cursor:pointer;background:var(--blue-bg);border:1px solid #cfe0ff;
+             border-radius:999px;padding:1px 8px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cm-time{font-size:11px;color:#98a2b3;margin-left:auto}
+  .cm-quote{font-size:12px;color:var(--ink2);border-left:2px solid var(--line);padding-left:8px;margin:0 0 6px;max-height:64px;overflow:auto}
+  .cm-text{font-size:13.5px;white-space:pre-wrap;word-break:break-word}
+  .cm-acts{display:flex;gap:6px;margin-top:9px}
+  .mini{font-size:11.5px;padding:3px 9px;border-radius:7px;border:1px solid var(--line);background:#fff;cursor:pointer;color:var(--ink2)}
+  .mini:hover{border-color:#c8d2e0;color:var(--ink)}
+  .mini.del:hover{color:var(--red);border-color:#f3c7c2}
+  .editor{border:1px solid var(--line);border-radius:11px;padding:11px 12px;margin-bottom:14px;background:#fbfcfe;display:none}
+  .editor.show{display:block}
+  .editor .who{font-size:12px;color:var(--ink2);margin-bottom:7px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .editor textarea{width:100%;min-height:96px;resize:vertical;border:1px solid var(--line);border-radius:8px;
+                   padding:9px 10px;font:inherit;font-size:13.5px;background:#fff}
+  .editor textarea:focus{outline:2px solid #cfe0ff;border-color:#9cc0f5}
+  .editor .row{display:flex;gap:8px;align-items:center;margin-top:8px}
+  .editor input.who-in{width:96px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;font:inherit;font-size:12.5px}
+  .hint{font-size:11.5px;color:#98a2b3;margin-top:6px}
+  .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(20px);background:#111827;color:#fff;
+         border-radius:10px;padding:10px 18px;font-size:13.5px;opacity:0;pointer-events:none;transition:.22s;z-index:99}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  .float-open{position:fixed;right:18px;bottom:18px;z-index:50;display:none;background:#111827;color:#fff;border:0;
+              border-radius:999px;padding:11px 18px;font-size:13.5px;cursor:pointer;box-shadow:0 8px 22px rgba(16,24,40,.3)}
+  body.side-hidden .float-open{display:inline-flex}
+
+  @media (max-width:1180px){
+    .sidebar{position:fixed;right:0;top:0;z-index:55;box-shadow:-8px 0 28px rgba(16,24,40,.12)}
+    .content{padding:22px 16px 90px}.gain{font-size:17px}
+  }
+  @media print{
+    .sidebar,.float-open,.rv-btn,.toolbar,.toast{display:none !important}
+    section.pt.collapsed .pt-body{display:block !important}
+    section.pt,.glance{break-inside:avoid;box-shadow:none}
+    .content{max-width:none;padding:0} body{background:#fff}
+  }
+
+  .figcap{text-align:center;color:#98a2b3;font-size:12px;margin-top:7px;line-height:1.7}
+  .figcap b{color:#5b6572}
+  body{overflow-x:hidden} /* 评审侧栏 hidden 态靠 margin-right:-380px 藏到视口外，必须裁掉横向滚动 */
+  @media (max-width:720px){
+    .content{padding:18px 10px 80px}
+    h1{font-size:19px}
+    .sub{font-size:12.5px}
+    .cap,.lead,.mech,.box,.nb p,.td,.cm-text{overflow-wrap:anywhere;word-break:break-word}
+    table{font-size:12px}
+    th,td{padding:7px 8px}
+    td.ev,th.ev,.ev{font-size:10.5px}
+    pre.calc{font-size:11px;white-space:pre-wrap;word-break:break-word}
+    .gain{font-size:15px}
+  }
+</style>
+</head>
+<body>
+
+<div class="layout">
+<main class="content">
+
+  <div class="hero">
+    <h1>CANN 相对 vllm-ascend 兜底的四个性能优势</h1>
+    <div class="sub">同样跑一个 MoE 层，CANN 版比兜底版<b>少一次算子下发、少发约 27% 的 token 流量、大 batch 不截断、低精度组合可调</b>。每条下面直接给“省了什么、省多少、数字怎么算的”。</div>
+    <div class="meta">
+      <span class="pill orange">CANN mc2/mega_moe</span>
+      <span class="pill blue">vllm-ascend dispatch_ffn_combine（兜底）</span>
+      <span class="pill">2026-12-17</span>
+      <span class="pill" id="statPill">评审 0 条</span>
+    </div>
+    <div class="toolbar">
+      <button class="btn primary" id="btnReviewMode">开始评审</button>
+      <button class="btn" id="btnExpandAll">全部展开</button>
+      <button class="btn" id="btnCollapseAll">全部收起</button>
+      <button class="btn ghost" id="btnToggleSide">评审面板</button>
+      <button class="btn ghost" id="btnExportJson">导出 JSON</button>
+      <button class="btn ghost" id="btnExportMd">复制 Markdown</button>
+      <button class="btn ghost" id="btnImport">导入 JSON</button>
+      <button class="btn danger ghost" id="btnClear">清空评审</button>
+    </div>
+  </div>
+
+  <div class="glance" data-rv="glance" data-rv-label="优势速览">
+    <h2>一句话优势（点行展开）</h2>
+    <table>
+      <thead><tr><th>优势（普通话）</th><th>省多少</th><th>在哪兑现</th></tr></thead>
+      <tbody>
+        <tr data-go="p1"><td><span class="g-gain">共享专家不用再单独跑一遍算子</span></td><td class="g-mag">≈ 0.6~0.8 ms / 步</td><td>P 侧 TTFT、D 侧 TPOT</td></tr>
+        <tr data-go="p2"><td><span class="g-gain">同一个 token 只往一个卡发一次</span></td><td class="g-mag">dispatch/combine 流量 −27%</td><td>跨卡通信时间</td></tr>
+        <tr data-go="p3"><td><span class="g-gain">大 batch 不会被截断、不会报错</span></td><td class="g-mag">C100/C150 能跑（兜底跑不了）</td><td>高并发档</td></tr>
+        <tr data-go="p4"><td><span class="g-gain">低精度组合能换（FP4/MXFP 可调）</span></td><td class="g-mag">算力省 20~30%（换精度换速度）</td><td>想压 TPOT 时</td></tr>
+      </tbody>
+    </table><div class="figcap"><b>表 1 · 四条优势速览（点行跳转对应章节）</b></div>
+
+  </div>
+
+  <!-- 优势一 -->
+  <section class="pt collapsed" data-rv="p1" data-rv-label="优势一 · 共享专家不单独跑">
+    <div class="pt-head" data-toggle="p1">
+      <span class="pt-no">优势一</span>
+      <div class="pt-title"><span class="mech">共享专家一起算</span><span class="arrow">→</span>
+        <span class="gain">每步省一次算子启动 + 一次显存往返</span></div>
+      <span class="mag">≈ 0.6~0.8 ms / 步</span>
+      <button class="rv-btn" data-rv-add="p1">＋ 评审</button><span class="chev">▾</span>
+    </div>
+    <div class="pt-body">
+      <h3 class="lbl">快在哪</h3>
+      <div class="box how" data-rv="p1.why" data-rv-label="一 · 快在哪">
+        MoE 层有两路 FFN：路由专家（topK）和共享专家。CANN 把两路<b>塞进同一次算子调用</b>；兜底版只算路由那一路，共享专家要框架再起一次算子 —— 多一次启动、多一次跨卡同步、中间结果还要写回显存再读出来。
+      </div>
+      <h3 class="lbl">省多少（怎么算的）</h3>
+      <pre class="calc">中间结果：[T, hidden] bf16，T=2048 / hidden=5120
+         = 2048 × 5120 × 2B = <span class="h">20.5 MB</span>
+        写一次 + 读一次 = 41 MB
+HBM 4 TB/s → 41 MB / 4 TB/s ≈ <span class="h">10 µs / 层</span>
+算子启动 + 跨卡同步 ≈ <span class="h">5~10 µs / 层</span>
+40 层 → 15~20 µs × 40 = <span class="h">0.6~0.8 ms / 步</span>
+<span class="c">（估算口径：只算被省掉的搬运与启动，不算两路都必须做的计算）</span></pre>
+      <h3 class="lbl c-how">证据</h3>
+      <table data-rv="p1.tbl" data-rv-label="一 · 证据">
+        <thead><tr><th>CANN 的做法</th><th>说明</th><th class="ev">出处</th></tr></thead>
+        <tbody>
+          <tr><td>共享专家作为入参传进算子</td><td>一次调用算两路</td><td class="ev">mega_moe.py:674-682</td></tr>
+          <tr><td>共享与路由共用一个 kernel 的 N/K 维度</td><td>省一次启动、省一次边界同步</td><td class="ev">mega_moe.hpp:126,155,491</td></tr>
+          <tr><td>兜底版没有这些参数</td><td>源码里搜不到“共享专家”</td><td class="ev">csrc/mc2 全树 grep shared_expert 零命中（0815 快照）</td></tr>
+        </tbody>
+      </table><div class="figcap"><b>表 2 · 优势一证据：共享专家作为入参一次算两路</b></div>
+
+      <h3 class="lbl c-pre">前提</h3>
+      <div class="box pre" data-rv="p1.pre" data-rv-label="一 · 前提">
+        要用上它，起服必须带 <code>enable_fused_mc2=3</code>（<span class="ev">ascend_config.py:814-820</span>）；A3 上共享权重得是 W8A8。我们线上是 3，满足。
+      </div>
+    </div>
+  </section>
+
+  <!-- 优势二 -->
+  <section class="pt collapsed" data-rv="p2" data-rv-label="优势二 · 去重少发流量">
+    <div class="pt-head" data-toggle="p2">
+      <span class="pt-no">优势二</span>
+      <div class="pt-title"><span class="mech">同一 token 只发一次</span><span class="arrow">→</span>
+        <span class="gain">dispatch / combine 流量降约 27%</span></div>
+      <span class="mag">流量 −27%</span>
+      <button class="rv-btn" data-rv-add="p2">＋ 评审</button><span class="chev">▾</span>
+    </div>
+    <div class="pt-body">
+      <h3 class="lbl">快在哪</h3>
+      <div class="box how" data-rv="p2.why" data-rv-label="二 · 快在哪">
+        一个 token 选 6 个专家，这 6 个专家分散在 8 张卡上。如果两个专家落在同一张卡，兜底版会把同一行 token 发两次；CANN 版先去重，<b>同一张卡只发一次</b>。回程（combine）同理。
+      </div>
+      <h3 class="lbl">省多少（怎么算的）</h3>
+      <pre class="calc">EP8、topK=6，随机路由下落到不同卡上的期望张数
+  = 8 × (1 − (7/8)^6) = 8 × 0.5512 ≈ <span class="h">4.41 张</span>
+需要发的份数：6 份 → <span class="h">4.41 份</span>
+省下：1 − 4.41/6 ≈ <span class="h">26.5% 的 dispatch 流量</span>
+回程 combine 同样是这个比例
+<span class="c">（我们实际 E=384 / EP8 → 每卡 48 个专家，topK=6）</span></pre>
+      <h3 class="lbl c-how">证据</h3>
+      <table data-rv="p2.tbl" data-rv-label="二 · 证据">
+        <thead><tr><th>CANN 的做法</th><th>说明</th><th class="ev">出处</th></tr></thead>
+        <tbody>
+          <tr><td>发送前去重表 + 去重预扫</td><td>同一张卡只收一次</td><td class="ev">mega_moe.cpp:678,737-740</td></tr>
+          <tr><td>行描述表按“去重后”算，注释写明不乘 topK</td><td>流量按去重后行数走</td><td class="ev">mega_moe.cpp:582-606（注释 :593）</td></tr>
+          <tr><td>回程两种去重：卡内（mode1）/ 服务器内（mode2）</td><td>回程也少一份</td><td class="ev">mega_moe.py:345-346</td></tr>
+          <tr><td>兜底版没有去重</td><td>topK 份全量收发</td><td class="ev">csrc/mc2 全树 grep dedup 零命中</td></tr>
+        </tbody>
+      </table><div class="figcap"><b>表 3 · 优势二证据：发送前去重表与回程两种去重</b></div>
+
+      <h3 class="lbl c-pre">前提</h3>
+      <div class="box pre" data-rv="p2.pre" data-rv-label="二 · 前提">
+        回程去重是可选模式：A2 不支持 mode1；A3 的 mode1 还要求 <code>dispatch_quant_mode=2</code>（<span class="ev">mega_moe.cpp:986-990</span>）。而我们当前配置下 vllm <b>没有传</b>这个模式（<span class="ev">moe_comm_method.py:511-525</span>）—— 也就是说<b>这条优势现在还没吃到</b>，属于“打开就有”。
+      </div>
+    </div>
+  </section>
+
+  <!-- 优势三 -->
+  <section class="pt collapsed" data-rv="p3" data-rv-label="优势三 · 大 batch 不截断">
+    <div class="pt-head" data-toggle="p3">
+      <span class="pt-no">优势三</span>
+      <div class="pt-title"><span class="mech">大 batch 不截断、不报错</span><span class="arrow">→</span>
+        <span class="gain">C100/C150 能跑；兜底会截断或报错</span></div>
+      <span class="mag">高并发档</span>
+      <button class="rv-btn" data-rv-add="p3">＋ 评审</button><span class="chev">▾</span>
+    </div>
+    <div class="pt-body">
+      <h3 class="lbl">快在哪</h3>
+      <div class="box how" data-rv="p3.why" data-rv-label="三 · 快在哪">
+        这不是“跑得快”，是“<b>高并发还能跑</b>”。兜底版把每卡最多能收的 token 写死成 65536，超了直接丢；另有一条 200MB 窗口门槛，超了直接报错。CANN 版按最坏情况开窗，默认不会越界。
+      </div>
+      <h3 class="lbl">差在哪（数字）</h3>
+      <table data-rv="p3.tbl" data-rv-label="三 · 对比">
+        <thead><tr><th></th><th>CANN</th><th>兜底</th></tr></thead>
+        <tbody>
+          <tr><td>每卡容量</td><td>按最坏情况自算（不越界）</td><td><b>写死 65536</b></td></tr>
+          <tr><td>超了怎么办</td><td>不丢（只可能精度略降，且有日志）</td><td><b>直接截断，静默丢 token</b></td></tr>
+          <tr><td>并发上限</td><td>EP ≤ 64（vllm 侧门），CANN 自身到 128/1024</td><td>EP ≤ 32；另有 200MB 窗口门槛</td></tr>
+        </tbody>
+      </table><div class="figcap"><b>表 4 · 优势三对比：大 batch 下两版行为差异</b></div>
+
+      <h3 class="lbl c-how">证据</h3>
+      <table data-rv="p3.ev2" data-rv-label="三 · 证据">
+        <thead><tr><th>项</th><th>说明</th><th class="ev">出处</th></tr></thead>
+        <tbody>
+          <tr><td>CANN 默认自算容量</td><td><code>max_recv_token_num=0</code> 由算子按公式算</td><td class="ev">moe_comm_method.py:463-489</td></tr>
+          <tr><td>兜底写死 65536</td><td>注释还特意说“不许读 mega_moe_max_tokens”</td><td class="ev">moe_comm_method.py:713-717</td></tr>
+          <tr><td>兜底越界截断</td><td><code>if (rowStart &lt; maxOutputSize)</code> 直接跳过</td><td class="ev">kernel.hpp:847-851,998-1002</td></tr>
+          <tr><td>兜底 200MB 门槛</td><td>超了 <b>GRAPH_FAILED 硬报错</b>，不是降级</td><td class="ev">tiling.cpp:289-294</td></tr>
+        </tbody>
+      </table><div class="figcap"><b>表 5 · 优势三证据：容量自算、写死 65536、越界截断与 200MB 门槛</b></div>
+
+      <h3 class="lbl c-pre">前提</h3>
+      <div class="box pre" data-rv="p3.pre" data-rv-label="三 · 前提">
+        只有跑到大 M / 高并发（我们的 97% × C100/C150）才会撞上；C8/C20 这种档位两边都能跑，看不出差别。
+      </div>
+    </div>
+  </section>
+
+  <!-- 优势四 -->
+  <section class="pt collapsed" data-rv="p4" data-rv-label="优势四 · 低精度组合可换">
+    <div class="pt-head" data-toggle="p4">
+      <span class="pt-no">优势四</span>
+      <div class="pt-title"><span class="mech">低精度组合能换</span><span class="arrow">→</span>
+        <span class="gain">想压算力时能换配方；兜底只有固定三档</span></div>
+      <span class="mag">算力省 20~30%（换精度换速度）</span>
+      <button class="rv-btn" data-rv-add="p4">＋ 评审</button><span class="chev">▾</span>
+    </div>
+    <div class="pt-body">
+      <h3 class="lbl">快在哪</h3>
+      <div class="box how" data-rv="p4.why" data-rv-label="四 · 快在哪">
+        权重用 FP4、激活用 FP8（W4A8）比 bf16 少搬一半权重、算得更快。CANN 把配方做成参数，<b>换一档不用换算子</b>；兜底版只有 int8 / int4 / bf16 三条固定路径，且没有 MXFP。
+      </div>
+      <h3 class="lbl">省多少（怎么算的）</h3>
+      <pre class="calc">路由权重从 FP8 降到 FP4：
+  每卡权重 w13+w2 ≈ 566 MB(FP4 口径)，
+  FP8 口径约 <span class="h">2×</span> → 权重搬运量减半
+以 MegaMoe 占窗口 <span class="h">51.5%</span>（D 侧 1216 实测）估：
+  该段内权重流量减半 ≈ 该段 3~5% 的时间
+<span class="c">（粗估；真要数得靠单算子 microbench 扫 M）</span></pre>
+      <h3 class="lbl c-how">证据</h3>
+      <table data-rv="p4.tbl" data-rv-label="四 · 证据">
+        <thead><tr><th>项</th><th>说明</th><th class="ev">出处</th></tr></thead>
+        <tbody>
+          <tr><td>CANN 量化模式是入参</td><td>A2/A3 支持直通 / W4A8-INT / MXFP；A5 支持直通 / MXFP</td><td class="ev">mega_moe.cpp:980-981；mega_moe.py:410-415</td></tr>
+          <tr><td>A5 多三种 MXFP 组合</td><td>W8A8MXFP / W4A8MXFP / W4A4MXFP</td><td class="ev">moe_utils.py:53-60；quant_type.py:42-48</td></tr>
+          <tr><td>兜底只有三条固定路径</td><td>按权重 dtype 分 int8 / int4 / 其它</td><td class="ev">dispatch_ffn_combine_torch_adpt.h:39-89</td></tr>
+          <tr><td>兜底没有 MXFP</td><td>三个 kernel 里搜不到</td><td class="ev">csrc/mc2 grep MXFP 零命中</td></tr>
+        </tbody>
+      </table><div class="figcap"><b>表 6 · 优势四证据：CANN 量化配方为入参 vs 兜底固定三档</b></div>
+
+      <h3 class="lbl c-pre">前提</h3>
+      <div class="box pre" data-rv="p4.pre" data-rv-label="四 · 前提">
+        <b>只有在 A5 上才是优势</b>：A2/A3 上双方都是三档（直通/W8A8/W4A8），配方数一样。我们 dsv41 线是 950 系（A5），所以这条对我们成立。
+      </div>
+    </div>
+  </section>
+
+  <!-- 不是性能优势 -->
+  <section class="pt collapsed" data-rv="p5" data-rv-label="附加 · 两条不是性能优势">
+    <div class="pt-head" data-toggle="p5">
+      <span class="pt-no">附加</span>
+      <div class="pt-title"><span class="mech">这两条不是“更快”，是“能不能跑”</span><span class="arrow">→</span>
+        <span class="gain">单独说清楚，别混进性能账里</span></div>
+      <span class="mag">取决能不能用</span>
+      <button class="rv-btn" data-rv-add="p5">＋ 评审</button><span class="chev">▾</span>
+    </div>
+    <div class="pt-body">
+      <table data-rv="p5.tbl" data-rv-label="附加 · 两条边界">
+        <thead><tr><th>事实</th><th>后果</th><th class="ev">出处</th></tr></thead>
+        <tbody>
+          <tr><td><b>A5 上兜底算子没注册</b>（只注册了 910B / 910_93）</td><td>A5 一旦降级，不是变慢，是根本没有兜底可用</td><td class="ev">dispatch_ffn_combine_def.cpp:93-94</td></tr>
+          <tr><td><b>激活只支持 SwiGLU</b>（兜底）；CANN 支持 5 种</td><td>模型换激活时，兜底不是变慢，是跑不起来</td><td class="ev">block_epilogue_pertoken_swiglu.hpp:227-232；mega_moe.py:23-29</td></tr>
+        </tbody>
+      </table><div class="figcap"><b>表 7 · 附加边界：A5 兜底未注册、激活只支持 SwiGLU</b></div>
+
+      <div class="box ok" data-rv="p5.ok" data-rv-label="附加 · 我们的情况">
+        我们线上：A5（950 系）+ 激活 silu → <b>这两条目前都不咬人</b>，但一旦换机或换模型，它们会决定“这条路还存不存在”。
+      </div>
+    </div>
+  </section>
+
+  <p style="color:#98a2b3;font-size:12.5px;line-height:1.9" data-rv="note" data-rv-label="附注 · 数字口径">
+    <b>数字口径</b>：①“0.6~0.8 ms/步”是“省掉的启动+同步+中间结果写读”的估算，按 40 层、T=2048、HBM 4 TB/s；②“27% 流量”是随机路由下的期望值（EP8/topK6），实际路由若偏斜会更高；③“算力省 20~30%”是权重位宽从 FP8 降到 FP4 的搬运量差，不是端到端收益——端到端要乘 MegaMoe 占窗（P 52.35% / D 51.53%）。<br>
+    <b>证据边界</b>：CANN 侧为 Python + host C++（device kernel 不在树内）；兜底算子 kernel 来自 0815 快照，host 接口与 r218 期可能不一致。全部静态阅读，未上机。
+  </p>
+
+<div class="note" style="margin-top:18px;font-size:13.5px;color:#5b6572"><b>系列阅读：</b>同场对比的另一篇《<a href="MegaMoe · DeepGEMM 相对 CANN 的三个收益.html" style="color:#1f6feb">DeepGEMM 相对 CANN 的三个收益</a>》；MegaMoE 这个算子出自 <a href="DeepEP 昇腾版 · MoE 专家并行通信的实现与 CANN vllm-ascend 衔接.html" style="color:#1f6feb">DeepEP 昇腾版</a>。两篇均为静态阅读取证，未上机；数字口径与证据边界见文末附注。</div>
+</main>
+
+<aside class="sidebar hidden" id="sidebar">
+  <div class="sb-head">
+    <h2>评审 <span style="color:#98a2b3;font-weight:400;font-size:12.5px" id="sbCount">0 条</span></h2>
+    <button class="btn ghost" id="btnCloseSide" style="padding:5px 10px">收起</button>
+  </div>
+  <div class="sb-body">
+    <div class="editor" id="editor">
+      <div class="who">评审对象：<span class="cm-anchor" id="edAnchor">—</span></div>
+      <div class="cm-quote" id="edQuote" style="display:none"></div>
+      <textarea id="edText" placeholder="写评审意见（Ctrl + Enter 保存）"></textarea>
+      <div class="row">
+        <input class="who-in" id="edAuthor" placeholder="署名">
+        <button class="btn primary" id="edSave" style="padding:6px 12px;font-size:13px">保存</button>
+        <button class="btn ghost" id="edCancel" style="padding:6px 12px;font-size:13px">取消</button>
+      </div>
+      <div class="hint">提示：在正文里选中文字后松手，可直接对“选中的那句话”批注。</div>
+    </div>
+    <div id="cmList"></div>
+  </div>
+  <div class="sb-foot">
+    <button class="btn ghost" id="fExportJson" style="font-size:12.5px;padding:6px 11px">导出 JSON</button>
+    <button class="btn ghost" id="fExportMd" style="font-size:12.5px;padding:6px 11px">复制 Markdown</button>
+    <button class="btn ghost" id="fImport" style="font-size:12.5px;padding:6px 11px">导入 JSON</button>
+  </div>
+</aside>
+</div>
+
+<button class="float-open" id="btnFloatOpen">评审 <span id="floatCount">0</span></button>
+<button class="rv-float" id="rvFloat">＋ 批注选中</button>
+<div class="toast" id="toast"></div>
+<input type="file" id="fileImport2" accept=".json" style="display:none">
+
+<script>
+(function(){
+  "use strict";
+  var KEY = "megamoe.cann.perf.adv.v1";
+  var state = { comments: [] };
+  var pending = { anchor:null, label:null, quote:null };
+  var reviewMode = false;
+
+  function $(id){ return document.getElementById(id); }
+  function uid(){ return "c" + Date.now().toString(36) + Math.random().toString(36).slice(2,6); }
+  function nowStr(){
+    var d=new Date(), p=function(n){ return (n<10?"0":"")+n; };
+    return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+" "+p(d.getHours())+":"+p(d.getMinutes());
+  }
+  function esc(s){ return (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+  function expand(key){
+    var s=document.querySelector('section.pt[data-rv="'+key+'"]');
+    if(s) s.classList.remove("collapsed");
+  }
+  function bindHeads(){
+    document.querySelectorAll(".pt-head").forEach(function(h){
+      h.addEventListener("click", function(e){
+        if(e.target.closest(".rv-btn")) return;
+        var key=h.getAttribute("data-toggle");
+        var s=document.querySelector('section.pt[data-rv="'+key+'"]');
+        if(s) s.classList.toggle("collapsed");
+      });
+    });
+  }
+  function expandAll(){ document.querySelectorAll("section.pt").forEach(function(s){ s.classList.remove("collapsed"); }); }
+  function collapseAll(){ document.querySelectorAll("section.pt").forEach(function(s){ s.classList.add("collapsed"); }); }
+
+  function load(){ try{ var raw=localStorage.getItem(KEY); if(raw){ var o=JSON.parse(raw); if(o&&o.comments) state.comments=o.comments; } }catch(e){} }
+  function save(){ try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){ toast("保存失败：浏览器禁止本地存储"); } }
+  function toast(m){ var t=$("toast"); t.textContent=m; t.classList.add("show"); clearTimeout(toast._t); toast._t=setTimeout(function(){ t.classList.remove("show"); },1900); }
+
+  function anchorEl(k){ return document.querySelector('[data-rv="'+k+'"]'); }
+  function anchorLabel(k){ var el=anchorEl(k); return (el && el.getAttribute("data-rv-label")) || k; }
+  function refreshAnchors(){
+    document.querySelectorAll("[data-rv]").forEach(function(el){ el.classList.remove("has-rv"); });
+    state.comments.forEach(function(c){ var el=anchorEl(c.anchor); if(el) el.classList.add("has-rv"); });
+  }
+  function jumpTo(k){
+    var el=anchorEl(k); if(!el) return;
+    var sec=el.closest?el.closest("section.pt"):null; if(sec) sec.classList.remove("collapsed");
+    setTimeout(function(){ el.scrollIntoView({behavior:"smooth",block:"center"});
+      el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash"); },60);
+  }
+
+  function openSide(){ $("sidebar").classList.remove("hidden"); document.body.classList.remove("side-hidden"); }
+  function closeSide(){ $("sidebar").classList.add("hidden"); document.body.classList.add("side-hidden"); }
+  function toggleSide(){ if($("sidebar").classList.contains("hidden")) openSide(); else closeSide(); }
+
+  function openEditor(anchor, quote){
+    pending.anchor=anchor; pending.label=anchorLabel(anchor); pending.quote=quote||null;
+    $("edAnchor").textContent=pending.label;
+    var q=$("edQuote");
+    if(quote){ q.style.display="block"; q.textContent="“"+quote+"”"; } else { q.style.display="none"; q.textContent=""; }
+    $("editor").classList.add("show"); openSide();
+    if(!$("edAuthor").value) $("edAuthor").value = localStorage.getItem(KEY+".author") || "";
+    setTimeout(function(){ $("edText").focus(); },60);
+  }
+  function closeEditor(){ $("editor").classList.remove("show"); $("edText").value=""; pending={anchor:null,label:null,quote:null}; }
+  function submitEditor(){
+    var txt=$("edText").value.trim();
+    if(!txt){ toast("内容为空"); return; }
+    if(!pending.anchor){ toast("未选锚点"); return; }
+    var author=$("edAuthor").value.trim()||"我";
+    try{ localStorage.setItem(KEY+".author", author); }catch(e){}
+    state.comments.push({ id:uid(), anchor:pending.anchor, label:pending.label, quote:pending.quote,
+                          text:txt, author:author, ts:nowStr(), status:"open" });
+    save(); render(); closeEditor(); toast("已添加评审");
+  }
+
+  function render(){
+    var list=$("cmList"), n=state.comments.length;
+    $("sbCount").textContent=n+" 条"; $("statPill").textContent="评审 "+n+" 条"; $("floatCount").textContent=n;
+    if(!n){
+      list.innerHTML='<div class="empty">还没有评审<br><span style="font-size:12px">点右上「开始评审」→ 展开优势 → ＋ 评审<br>或选中一句话 → ＋ 批注选中</span></div>';
+      refreshAnchors(); return;
+    }
+    var html="";
+    state.comments.slice().reverse().forEach(function(c){
+      html+='<div class="cm '+(c.status||"open")+'">'
+        +'<div class="cm-top">'
+        +'<span class="cm-anchor" data-jump="'+esc(c.anchor)+'">'+esc(c.label||c.anchor)+'</span>'
+        +'<span class="cm-time">'+esc(c.ts||"")+(c.author?(" · "+esc(c.author)):"")+'</span>'
+        +'</div>'
+        +(c.quote?'<div class="cm-quote">“'+esc(c.quote)+'”</div>':'')
+        +'<div class="cm-text">'+esc(c.text)+'</div>'
+        +'<div class="cm-acts">'
+        +'<button class="mini" data-status="'+esc(c.id)+'">'+((c.status==="resolved")?"重新打开":"标为已解决")+'</button>'
+        +'<button class="mini del" data-del="'+esc(c.id)+'">删除</button>'
+        +'</div></div>';
+    });
+    list.innerHTML=html;
+    list.querySelectorAll("[data-jump]").forEach(function(b){ b.onclick=function(){ jumpTo(b.getAttribute("data-jump")); }; });
+    list.querySelectorAll("[data-status]").forEach(function(b){
+      b.onclick=function(){ var id=b.getAttribute("data-status");
+        state.comments.forEach(function(c){ if(c.id===id) c.status=(c.status==="resolved"?"open":"resolved"); });
+        save(); render(); };
+    });
+    list.querySelectorAll("[data-del]").forEach(function(b){
+      b.onclick=function(){ var id=b.getAttribute("data-del");
+        if(!confirm("删除这条评审？")) return;
+        state.comments=state.comments.filter(function(c){ return c.id!==id; });
+        save(); render(); };
+    });
+    refreshAnchors();
+  }
+
+  function bindAddButtons(){
+    document.querySelectorAll("[data-rv-add]").forEach(function(btn){
+      btn.addEventListener("click", function(e){
+        e.stopPropagation();
+        expand(btn.getAttribute("data-rv-add"));
+        openEditor(btn.getAttribute("data-rv-add"), null);
+      });
+    });
+  }
+
+  var floatBtn=$("rvFloat");
+  function selectionBlock(){
+    var sel=window.getSelection(); if(!sel||sel.isCollapsed) return null;
+    var node=sel.anchorNode; if(!node) return null;
+    var el=(node.nodeType===1)?node:node.parentElement;
+    var host=el&&el.closest?el.closest("[data-rv]"):null;
+    return host?{host:host,text:sel.toString().trim()}:null;
+  }
+  document.addEventListener("mouseup", function(e){
+    if(!reviewMode) return;
+    if(e.target.closest && (e.target.closest(".sidebar")||e.target.closest(".toolbar")||e.target.closest(".pt-head"))) return;
+    setTimeout(function(){
+      var s=selectionBlock();
+      if(s&&s.text&&s.text.length>=2){
+        var r=window.getSelection().getRangeAt(0).getBoundingClientRect();
+        floatBtn.style.display="inline-flex";
+        floatBtn.style.left=Math.min(window.innerWidth-170, Math.max(12, r.left+r.width/2-60))+"px";
+        floatBtn.style.top=(r.top-44)+"px";
+        floatBtn._target=s;
+      } else { floatBtn.style.display="none"; }
+    },0);
+  });
+  document.addEventListener("mousedown", function(e){
+    if(floatBtn.contains(e.target)) return;
+    if(!e.target.closest||!e.target.closest(".content")) floatBtn.style.display="none";
+  });
+  floatBtn.onclick=function(){
+    var s=floatBtn._target; floatBtn.style.display="none"; if(!s) return;
+    openEditor(s.host.getAttribute("data-rv"), s.text.slice(0,300));
+  };
+
+  function exportJson(){
+    var blob=new Blob([JSON.stringify({doc:"megamoe-cann-perf-adv", exportedAt:nowStr(), comments:state.comments},null,2)],{type:"application/json"});
+    var a=document.createElement("a"); a.href=URL.createObjectURL(blob);
+    a.download="评审_CANN性能优势_"+nowStr().replace(/[: ]/g,"-")+".json"; a.click();
+    setTimeout(function(){ URL.revokeObjectURL(a.href); },1500); toast("已导出 JSON");
+  }
+  function exportMd(){
+    var out=["# 评审意见："+document.title,"","导出时间："+nowStr(),""];
+    if(!state.comments.length) out.push("（暂无评审）");
+    state.comments.forEach(function(c,i){
+      out.push("## "+(i+1)+". ["+(c.status==="resolved"?"已解决":"待处理")+"] "+(c.label||c.anchor));
+      if(c.quote) out.push("> "+c.quote.replace(/\n/g," "));
+      out.push(""); out.push(c.text); out.push(""); out.push("—— "+(c.author||"")+" · "+(c.ts||"")); out.push("");
+    });
+    var txt=out.join("\n");
+    if(navigator.clipboard&&navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(function(){ toast("Markdown 已复制"); },function(){ fallbackCopy(txt); });
+    else fallbackCopy(txt);
+  }
+  function fallbackCopy(txt){
+    var ta=document.createElement("textarea"); ta.value=txt; document.body.appendChild(ta); ta.select();
+    try{ document.execCommand("copy"); toast("Markdown 已复制"); }catch(e){ toast("复制失败，请用导出 JSON"); }
+    document.body.removeChild(ta);
+  }
+  function importJson(file){
+    var fr=new FileReader();
+    fr.onload=function(){
+      try{
+        var o=JSON.parse(fr.result), arr=o.comments||o;
+        if(!Array.isArray(arr)) throw new Error("格式不对");
+        var add=0;
+        arr.forEach(function(c){
+          if(!c||!c.anchor||!c.text) return;
+          if(state.comments.some(function(x){ return x.id===c.id; })) return;
+          c.id=c.id||uid(); c.status=c.status||"open"; c.ts=c.ts||nowStr();
+          state.comments.push(c); add++;
+        });
+        save(); render(); toast("导入 "+add+" 条评审");
+      }catch(e){ toast("导入失败："+e.message); }
+    };
+    fr.readAsText(file,"utf-8");
+  }
+
+  $("btnReviewMode").onclick=function(){
+    reviewMode=!reviewMode;
+    document.body.classList.toggle("rev",reviewMode);
+    this.classList.toggle("primary",!reviewMode);
+    this.classList.toggle("on",reviewMode);
+    this.textContent=reviewMode?"评审模式：开（点此关闭）":"开始评审";
+    if(reviewMode) openSide();
+    toast(reviewMode?"评审模式已开：展开后悬停标题出现 ＋，或选中文字批注":"已回到阅读模式");
+  };
+  $("btnExpandAll").onclick=expandAll;
+  $("btnCollapseAll").onclick=collapseAll;
+  $("btnToggleSide").onclick=toggleSide;
+  $("btnCloseSide").onclick=closeSide;
+  $("btnFloatOpen").onclick=openSide;
+  $("edSave").onclick=submitEditor;
+  $("edCancel").onclick=closeEditor;
+  $("edText").addEventListener("keydown",function(e){
+    if((e.ctrlKey||e.metaKey)&&e.key==="Enter"){ e.preventDefault(); submitEditor(); }
+    if(e.key==="Escape") closeEditor();
+  });
+  $("btnExportJson").onclick=exportJson;
+  $("btnExportMd").onclick=exportMd;
+  $("fExportJson").onclick=exportJson;
+  $("fExportMd").onclick=exportMd;
+  $("btnImport").onclick=function(){ $("fileImport2").click(); };
+  $("fImport").onclick=function(){ $("fileImport2").click(); };
+  $("fileImport2").onchange=function(e){ if(e.target.files[0]) importJson(e.target.files[0]); e.target.value=""; };
+  $("btnClear").onclick=function(){
+    if(!state.comments.length){ toast("没有评审可清空"); return; }
+    if(!confirm("清空全部 "+state.comments.length+" 条评审？建议先导出 JSON。")) return;
+    state.comments=[]; save(); render(); toast("已清空");
+  };
+  document.addEventListener("keydown",function(e){ if(e.key==="Escape") floatBtn.style.display="none"; });
+
+  document.querySelectorAll(".glance tbody tr[data-go]").forEach(function(tr){
+    tr.addEventListener("click", function(){
+      var key=tr.getAttribute("data-go"); expand(key);
+      var el=anchorEl(key);
+      if(el) setTimeout(function(){ el.scrollIntoView({behavior:"smooth",block:"start"}); },40);
+    });
+  });
+
+  load(); bindHeads(); bindAddButtons(); render();
+  document.body.classList.add("side-hidden");
+  window.__REVIEW__={ get state(){ return state; }, save:save, render:render };
+})();
+</script>
+
+<div style="max-width:1080px;margin:44px auto 10px;padding:16px 40px 0;border-top:1px solid #e3e7ee;font-size:13px;color:#6b7280"><a href="../index.html" style="color:inherit;text-decoration:none">华杉的技术博客</a> &middot; <a href="https://beian.miit.gov.cn/" target="_blank" rel="nofollow" style="color:inherit;text-decoration:none">苏ICP备2026063680号-1</a></div>
+<script defer src="../qrcode.min.js"></script>
+<script defer src="../share.js?v=2"></script>
+</body>
+</html>
