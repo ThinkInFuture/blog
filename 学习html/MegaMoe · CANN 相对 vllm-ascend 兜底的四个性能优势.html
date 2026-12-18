@@ -156,7 +156,9 @@
 
   .figcap{text-align:center;color:#98a2b3;font-size:12px;margin-top:7px;line-height:1.7}
   .figcap b{color:#5b6572}
-  body{overflow-x:hidden} /* 评审侧栏 hidden 态靠 margin-right:-380px 藏到视口外，必须裁掉横向滚动 */
+  body{overflow-x:hidden}
+  /* 侧栏藏起改为 display:none：原 margin-right:-380px 藏在视口外会产生 380px 横向滚动（实测 scrollX=380）*/
+  .sidebar.hidden{display:none}
   @media (max-width:720px){
     .content{padding:18px 10px 80px}
     h1{font-size:19px}
